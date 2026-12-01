@@ -1,5 +1,6 @@
 const { calcMemberPrice } = require('./member-level');
 const { getUserProfile } = require('./user-profile');
+const { resolveAssetUrl } = require('./asset-url');
 
 function roundMoney(value, digits = 2) {
   const factor = Math.pow(10, digits);
@@ -24,6 +25,30 @@ function fromCents(value) {
 }
 
 /**
+ * 补全商品对象的图片地址（幂等）。
+ *
+ * 后端后台上传的图存的是 /api/v1/files/public/... 站内相对路径，
+ * 小程序 <image> 会把它当代码包内路径解析，找不到文件便静默空白
+ * （2026-11-27 线上「部分商品看不到图」的根因）。
+ * 顶层 image 与 specDetail.galleryImage 必须同源处理，
+ * 否则会出现「弹层有图、列表空白」这类割裂。
+ */
+function withResolvedImages(product) {
+  const source = product || {};
+  const detail = source.specDetail;
+  const next = Object.assign({}, source, {
+    image: resolveAssetUrl(source.image || source.galleryImage || '', 'thumb'),
+    badgeIcon: resolveAssetUrl(source.badgeIcon || '')
+  });
+  if (detail) {
+    next.specDetail = Object.assign({}, detail, {
+      galleryImage: resolveAssetUrl(detail.galleryImage || source.image || '', 'display')
+    });
+  }
+  return next;
+}
+
+/**
  * 把后端 /api/v1/app/menu 下发的扁平商品字段适配为 spec-sheet 需要的 specDetail 结构。
  *
  * 后端 MenuDTO.MenuProduct 使用扁平字段（ingredients / specGroups / specTag），
@@ -33,14 +58,19 @@ function fromCents(value) {
 function normalizeSpecProduct(product = {}) {
   const source = product || {};
   if (!source.id) return source;
-  if (source.specDetail) return source;
+  // 已归一化过的对象仍要补图片地址：它可能来自订单快照或旧缓存，
+  // 带着后端下发的 /api/... 相对路径而不再经过下面的字段适配。
+  if (source.specDetail) return withResolvedImages(source);
 
   const price = source.price == null ? 0 : fromCents(source.price);
   const originalPrice = source.originalPrice == null ? price : fromCents(source.originalPrice);
   const storedValuePrice = source.storedValuePrice == null ? 0 : fromCents(source.storedValuePrice);
 
   const specDetail = {
-    galleryImage: source.galleryImage || source.image || '',
+    // 后端后台上传的图存的是 /api/v1/files/public/... 站内相对路径，
+    // 小程序 <image> 会把它当代码包内路径解析导致静默空白（2026-11-27 线上问题）。
+    // 统一在这里补全为绝对地址，覆盖列表卡、规格弹层与详情页三处渲染。
+    galleryImage: resolveAssetUrl(source.galleryImage || source.image || '', 'display'),
     imageDisclaimer: source.imageDisclaimer || '',
     promotionText: source.promotionText || '',
     priceLabel: source.priceLabel || '会员价',
@@ -66,12 +96,14 @@ function normalizeSpecProduct(product = {}) {
     }))
   };
 
-  return Object.assign({}, source, {
-    price,
-    originalPrice,
-    storedValuePrice,
-    specDetail
-  });
+  return withResolvedImages(
+    Object.assign({}, source, {
+      price,
+      originalPrice,
+      storedValuePrice,
+      specDetail
+    })
+  );
 }
 
 function buildSpecState(product = {}, options = {}) {

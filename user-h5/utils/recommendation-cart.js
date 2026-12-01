@@ -10,6 +10,7 @@
  */
 const { applyStoreListing, buildCartItem, mergeCartItem } = require('./cart');
 const { buildSpecState, normalizeSpecProduct } = require('./spec-sheet');
+const { resolveAssetUrl } = require('./asset-url');
 
 const RECOMMENDATION_RADIUS_KM = 5;
 const DEFAULT_CONCURRENCY = 3;
@@ -30,7 +31,8 @@ function normalizeRequestItems(products) {
       const item = {
         productId: String(product.productId),
         name: product.name || '',
-        image: product.image || '',
+        // 推荐条目图可能来自后端上传的 /api/... 相对路径，先补全再进购物车
+        image: resolveAssetUrl(product.image || '', 'thumb'),
         reason: product.reason || ''
       };
       if (Array.isArray(product.selectedOptionIds)) {

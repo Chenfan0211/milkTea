@@ -13,7 +13,7 @@
     <scroll-view class="spec-sheet__scroll" scroll-y show-scrollbar="{{false}}" bindscroll="handleScroll">
       <view wx:if="{{mode !== 'edit'}}" class="spec-sheet__hero">
         <view class="spec-sheet__hero-media">
-          <image class="spec-sheet__hero-image" src="{{product.specDetail.galleryImage}}" mode="aspectFit" />
+          <image class="spec-sheet__hero-image" src="{{heroImage}}" mode="aspectFit" binderror="handleHeroImageError" />
           <image wx:if="{{product.badgeIcon}}" class="spec-sheet__hero-badge" src="{{product.badgeIcon}}" mode="aspectFit" />
         </view>
         <text class="spec-sheet__image-note">{{product.specDetail.imageDisclaimer}}</text>

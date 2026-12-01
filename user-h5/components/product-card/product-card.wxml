@@ -1,6 +1,6 @@
 <view class="product-card {{showDivider ? 'has-divider' : ''}}">
   <view class="product-card__media">
-    <image class="product-card__image" src="{{product.image}}" mode="aspectFit" />
+    <image class="product-card__image" src="{{imageSrc}}" mode="aspectFit" binderror="handleImageError" />
     <image wx:if="{{product.badgeIcon}}" class="product-card__badge" src="{{product.badgeIcon}}" mode="aspectFit" />
   </view>
   <view class="product-card__content">

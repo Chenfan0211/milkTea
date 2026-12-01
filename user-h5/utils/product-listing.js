@@ -1,4 +1,5 @@
 const api = require('./api');
+const { resolveAssetUrl } = require('./asset-url');
 
 // 菜单内存镜像。
 //
@@ -10,6 +11,40 @@ let menuCatalog = [];
 // 菜单镜像的最近一次同步状态，供页面区分「首次加载失败」与「已有镜像的刷新失败」。
 // 前者必须让用户知道（否则页面会一直空着且无从重试），后者保留旧镜像即可。
 let menuSyncState = { loaded: false, error: null, updatedAt: 0 };
+
+/**
+ * 归一化单个菜单商品的图片地址。
+ *
+ * 后端后台上传的图存的是 /api/v1/files/public/... 站内相对路径，
+ * 小程序 <image> 会当代码包内路径解析而静默空白（2026-11-27 线上问题）。
+ * 镜像层统一补全，优惠券适用商品、推荐加购、体质报告等所有读镜像的页面
+ * 都能直接拿到可用地址，不必各自实现一遍。
+ */
+function withResolvedImage(product) {
+  if (!product || typeof product !== 'object') return product;
+  return Object.assign({}, product, {
+    image: resolveAssetUrl(product.image || product.galleryImage || '', 'thumb'),
+    galleryImage: resolveAssetUrl(product.galleryImage || product.image || '', 'display'),
+    badgeIcon: resolveAssetUrl(product.badgeIcon || '')
+  });
+}
+
+/** 归一化整棵「tab -> group -> category -> products」菜单树的图片地址。 */
+function withResolvedMenuImages(tabs) {
+  return (Array.isArray(tabs) ? tabs : []).map(tab =>
+    Object.assign({}, tab, {
+      groups: (tab.groups || []).map(group =>
+        Object.assign({}, group, {
+          categories: (group.categories || []).map(category =>
+            Object.assign({}, category, {
+              products: (category.products || []).map(withResolvedImage)
+            })
+          )
+        })
+      )
+    })
+  );
+}
 
 /**
  * 用远端数据刷新菜单镜像（页面每次展示时调用）。
@@ -27,7 +62,7 @@ function refreshMenuFromRemote(storeSubjectId) {
   return api
     .fetchMenu(storeSubjectId)
     .then(list => {
-      const arr = Array.isArray(list) ? list : [];
+      const arr = withResolvedMenuImages(list);
       if (arr.length) {
         menuCatalog = arr;
       } else if (storeSubjectId != null) {
@@ -56,7 +91,7 @@ function getMenuSyncState() {
 }
 /** 直接注入菜单镜像（仅供测试使用）。 */
 function setMenuCatalogForTest(list) {
-  menuCatalog = Array.isArray(list) ? list : [];
+  menuCatalog = withResolvedMenuImages(list);
   return menuCatalog;
 }
 

@@ -3,6 +3,7 @@ const api = require('../../utils/api');
 const { getPoints, notifyPointsChanged } = require('../../utils/points');
 const { refreshUserProfileFromRemote } = require('../../utils/user-profile');
 const { resolveStoreCatalog } = require('../../utils/store');
+const { resolveAssetUrl } = require('../../utils/asset-url');
 
 const ALL_CATEGORY = { id: 'all', label: '全部' };
 
@@ -22,6 +23,17 @@ function filterProductsByCategory(products, categoryId) {
   const list = Array.isArray(products) ? products : [];
   if (categoryId === 'all') return list;
   return list.filter(item => item && item.category === categoryId);
+}
+
+/**
+ * 积分商品图归一化。
+ *
+ * 当前 seed 多为本地 /assets 路径，但后台已支持为积分商品上传图片，
+ * 上传后的值会是 /api/v1/files/public/... 相对路径，不补全就会静默空白。
+ */
+function normalizePointsProduct(product) {
+  if (!product || typeof product !== 'object') return product;
+  return Object.assign({}, product, { image: resolveAssetUrl(product.image || '', 'thumb') });
 }
 
 Page(
@@ -48,7 +60,7 @@ Page(
       const productsRequest = api.fetchPointsProducts().catch(() => []);
       return Promise.all([categoriesRequest, productsRequest]).then(([categories, products]) => {
         const pointsCategories = normalizeCategories(categories);
-        const list = Array.isArray(products) ? products : [];
+        const list = (Array.isArray(products) ? products : []).map(normalizePointsProduct);
         const activeCategory = pointsCategories.some(item => item.id === this.data.activeCategory)
           ? this.data.activeCategory
           : 'all';

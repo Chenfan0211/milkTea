@@ -1,3 +1,17 @@
+const { resolveAssetUrl } = require('./asset-url');
+
+/**
+ * 购物车条目图片归一化。
+ *
+ * 商品图可能来自后端上传的 /api/v1/files/public/... 相对路径，
+ * 小程序 <image> 无法解析而静默空白（2026-11-27 线上问题）。
+ * 购物车条目会在点单页、购物车弹层、结算页、订单快照间流转，
+ * 在这里统一收口可避免逐页补一遍。
+ */
+function cartItemImage(value) {
+  return resolveAssetUrl(value || '', 'thumb');
+}
+
 function buildCartId(productId, selectedOptionIds = []) {
   return [productId, ...selectedOptionIds].filter(Boolean).join('-');
 }
@@ -20,7 +34,7 @@ function mergeEditedCartItem(items, editedId, payload) {
     storedValuePrice: payload.storedValuePrice || 0,
     storedValueDiscount: payload.storedValueDiscount || 0,
     quantity: payload.quantity,
-    image: payload.product.image
+    image: cartItemImage(payload.product.image)
   });
 
   const duplicateIndex = items.findIndex((item, index) => index !== editedIndex && item.id === nextId);
@@ -91,7 +105,7 @@ function buildCartItem(payload = {}) {
     quantity: Math.max(1, Number(payload.quantity) || 1),
     selected: true,
     listed: true,
-    image: product.image
+    image: cartItemImage(product.image)
   };
   if (payload.priceMode) item.priceMode = String(payload.priceMode);
   return item;
@@ -133,6 +147,7 @@ module.exports = {
   applyStoreListing,
   buildCartId,
   buildCartItem,
+  cartItemImage,
   mergeCartItem,
   mergeEditedCartItem,
   removeCartItems

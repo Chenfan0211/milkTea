@@ -1,4 +1,8 @@
 const { buildSpecState } = require('../../utils/spec-sheet');
+const { resolveAssetUrl } = require('../../utils/asset-url');
+
+/** 商品图加载失败时的本地占位图（运营素材，位于 3x 高清目录）。 */
+const FALLBACK_IMAGE = '/assets/images/3x/menu-product.jpg';
 
 Component({
   properties: {
@@ -10,7 +14,8 @@ Component({
     initialSelectedOptionIds: { type: Array, value: [] }
   },
   data: {
-    state: buildSpecState({})
+    state: buildSpecState({}),
+    heroImage: FALLBACK_IMAGE
   },
   observers: {
     'visible, product, mode, initialQuantity, initialSelectedOptionIds'(
@@ -21,14 +26,28 @@ Component({
       initialSelectedOptionIds
     ) {
       if (visible) {
+        const detail = (product && product.specDetail) || {};
         this.setData({
-          state: buildSpecState(product, { mode, initialQuantity, initialSelectedOptionIds })
+          state: buildSpecState(product, { mode, initialQuantity, initialSelectedOptionIds }),
+          // 兜底再解析一次：即使上游漏了补全，弹层也不会出现空白主图
+          heroImage:
+            resolveAssetUrl(detail.galleryImage || (product && product.image) || '', 'display') || FALLBACK_IMAGE
         });
       }
     }
   },
   methods: {
     noop() {},
+    /**
+     * 主图加载失败兜底。
+     *
+     * 2026-11-27 线上问题：图片地址不可解析时 <image> 只会静默空白。
+     * 这里显式降级为占位图，让故障可见、可感知，而不是一片白。
+     */
+    handleHeroImageError() {
+      if (this.data.heroImage === FALLBACK_IMAGE) return;
+      this.setData({ heroImage: FALLBACK_IMAGE });
+    },
     handleClose() {
       this.triggerEvent('close');
     },

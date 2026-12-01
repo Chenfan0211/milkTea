@@ -3,6 +3,7 @@ const { withShare } = require('../../utils/share');
 const api = require('../../utils/api');
 const { getPoints, notifyPointsChanged } = require('../../utils/points');
 const { requestContextualSubscribe } = require('../../utils/subscribe-message');
+const { resolveAssetUrl } = require('../../utils/asset-url');
 
 function roundMoney(value) {
   return Math.round(value * 10) / 10;
@@ -43,7 +44,8 @@ Page(
           const points = Number(item.points) || 0;
           const stockCap = Math.min(stock, 99);
           this.setData({
-            item: Object.assign({}, item, { points }),
+            // 图片由后端 points_product.image 下发，可能是 /api/... 相对路径
+            item: Object.assign({}, item, { points, image: resolveAssetUrl(item.image || '', 'thumb') }),
             quantity: 1,
             stock,
             maxQuantity: isCoupon ? 1 : limit > 0 ? Math.min(limit, stockCap) : stockCap,

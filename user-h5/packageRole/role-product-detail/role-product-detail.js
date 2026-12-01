@@ -1,6 +1,7 @@
 const { withShare } = require('../../utils/share');
 const { ensureBusinessRole } = require('../../utils/role-page');
 const { getCurrentBusinessRole, getBoundStore, getCurrentSubjectId } = require('../../utils/roles');
+const { resolveAssetUrl } = require('../../utils/asset-url');
 const api = require('../../utils/api');
 
 const ROLE_CENTER_URL = '/packageRole/role-center/role-center';
@@ -81,6 +82,11 @@ Page(
           )
         })
       );
+      // 商品图由后端 product.image 下发，后台上传的图是 /api/... 相对路径，
+      // 小程序 <image> 会当代码包内路径解析而静默空白，这里统一补全
+      product.image = resolveAssetUrl(product.image || '', 'thumb');
+      product.galleryImage = resolveAssetUrl(product.galleryImage || product.image || '', 'display');
+      product.badgeIcon = resolveAssetUrl(product.badgeIcon || '');
       product.tags = Array.isArray(product.tags) ? product.tags : [];
       product.tips = Array.isArray(product.tips) ? product.tips : [];
       return product;

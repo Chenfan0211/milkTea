@@ -1,6 +1,7 @@
 const { withShare } = require('../../utils/share');
 const { ensureBusinessRole } = require('../../utils/role-page');
 const { getCurrentBusinessRole, getBoundStore, getCurrentSubjectId } = require('../../utils/roles');
+const { resolveAssetUrl } = require('../../utils/asset-url');
 const api = require('../../utils/api');
 
 const ROLE_CENTER_URL = '/packageRole/role-center/role-center';
@@ -130,7 +131,10 @@ Page(
           const mapped = records.map(item =>
             Object.assign({}, item, {
               selected: selected.indexOf(item.id) >= 0,
-              priceText: this.formatPrice(item.price)
+              priceText: this.formatPrice(item.price),
+              // 选品接口原样透传 product.image，后台上传的图是 /api/... 相对路径，
+              // 小程序 <image> 无法解析会静默空白
+              image: resolveAssetUrl(item.image || '', 'thumb')
             })
           );
           const products = append ? this.data.products.concat(mapped) : mapped;

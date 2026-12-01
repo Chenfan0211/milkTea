@@ -1,6 +1,7 @@
 const { withShare } = require('../../utils/share');
 const loginGuard = require('../../utils/login-guard');
 const api = require('../../utils/api');
+const { resolveAssetUrl } = require('../../utils/asset-url');
 const { exchangeRecordCategories } = require('../../data/mock');
 
 Page(
@@ -52,7 +53,8 @@ Page(
         id: String(record.id == null ? record.exchangeNo || '' : record.id),
         exchangeNo: record.exchangeNo || '',
         name: record.productName || record.name || '时光币兑换',
-        image: record.productImage || '',
+        // productImage 由后端 points_product.image 下发，可能是 /api/... 相对路径
+        image: resolveAssetUrl(record.productImage || '', 'thumb'),
         quantity: Number(record.quantity) || 1,
         pickupCode: record.pickupCode || '',
         status: String(record.status || '').toLowerCase(),

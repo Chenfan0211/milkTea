@@ -1,5 +1,6 @@
 const { formatOrderAmount } = require('../data/mock');
 const api = require('./api');
+const { resolveAssetUrl } = require('./asset-url');
 const { formatDateTime } = require('./date-format');
 const { resolveGiftCardDisplay } = require('./gift-card');
 
@@ -324,11 +325,12 @@ function cloneOrder(order) {
   const normalized = normalizeOrderShape(order) || {};
   return Object.assign({}, normalized, {
     // 条目补齐 id：后端 OrderDTO.Item 无 id，wx:key 需要稳定标识，避免渲染告警
+    // 图片同时归一化：订单条目图由后端商品图快照而来，可能仍是 /api/... 相对路径
     items: Array.isArray(normalized.items)
       ? normalized.items.map((item, index) =>
           Object.assign({}, item, {
             id: item.id || item.productId || 'item-' + index,
-            image: item.image || '/assets/images/3x/menu-product.jpg'
+            image: resolveAssetUrl(item.image || '/assets/images/3x/menu-product.jpg', 'thumb')
           })
         )
       : [],
@@ -473,7 +475,10 @@ function decorateItem(item) {
     [NORMALIZED_FLAG]: true,
     unitPrice: Number.isFinite(Number(item.unitPrice)) ? toYuan(item.unitPrice) : item.unitPrice,
     originalPrice: Number.isFinite(Number(item.originalPrice)) ? toYuan(item.originalPrice) : item.originalPrice,
-    subTotal: Number.isFinite(Number(item.subTotal)) ? toYuan(item.subTotal) : item.subTotal
+    subTotal: Number.isFinite(Number(item.subTotal)) ? toYuan(item.subTotal) : item.subTotal,
+    // 条目图来自后端商品图快照，可能是 /api/... 相对路径；resolveAssetUrl 幂等，重复调用无副作用。
+    // 无图时回落本地占位图，保证任何渲染路径都不会出现空白缩略图。
+    image: resolveAssetUrl(item.image || '/assets/images/3x/menu-product.jpg', 'thumb')
   });
 }
 
@@ -623,11 +628,15 @@ function decorateOrder(order, now) {
     title: order.title || order.storeName || (giftCardDisplay && giftCardDisplay.name) || firstItem.name || '订单',
     // 取值优先级：后端显式 coverImage > 礼品卡卡面 > 储值兜底图 > 首个商品图。
     // 礼品卡不并入「储值兜底」分支：卡面由运营配置，不能被静态兜底图覆盖。
-    coverImage:
+    // 统一走 resolveAssetUrl：后端可能下发 /api/v1/files/public/... 相对路径，
+    // 小程序 <image> 无法解析会静默空白。封面不追加 variant —— 它可能是卡面、
+    // 储值横幅等非商品缩略图，压缩规格由各自素材决定。
+    coverImage: resolveAssetUrl(
       order.coverImage ||
-      (giftCardDisplay && giftCardDisplay.image) ||
-      (order.category === 'stored-value' ? STORED_VALUE_COVER_IMAGE : firstItem.image) ||
-      '',
+        (giftCardDisplay && giftCardDisplay.image) ||
+        (order.category === 'stored-value' ? STORED_VALUE_COVER_IMAGE : firstItem.image) ||
+        ''
+    ),
     // 展示用字段：订单时间统一为中文完整格式，原始 orderInfo 保留供排序 / 逻辑使用。
     payTimeText: order.payTime ? formatDateTime(order.payTime) : '',
     createdAtText: order.orderInfo && order.orderInfo.createdAt ? formatDateTime(order.orderInfo.createdAt) : ''
