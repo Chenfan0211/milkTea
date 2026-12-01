@@ -297,7 +297,54 @@ public class RefundService {
             }
             return;
         }
+        // 归集失败：钱已分给经营者且无法收回，本次退款由平台垫付。
+        // 必须在置失败之前上报对账异常 —— 否则垫付金额无人知晓、无从追偿。
+        // 上报失败不阻断退款流程（用户优先），但会记 ERROR 供人工补录。
+        if (result.collectFailed()) {
+            reportCollectFailure(refund, result.failReason());
+        }
         markFailed(refund, result.failReason());
+    }
+
+    /**
+     * 上报「退款归集失败」到 server 的对账池。
+     *
+     * <p><b>为什么必须上报</b>：归集失败意味着易宝无法把已分账的钱从经营者
+     * 子商户账户收回，这笔退款实际由<b>平台垫付</b>。若不记录，运营既不知情
+     * 也无从向经营者追偿，形成资金损失。
+     *
+     * <p><b>失败不阻断</b>：上报异常只记 ERROR，不抛出 ——
+     * 退款本身仍要推进（用户优先），垫付记录由运营按日志人工补录。
+     *
+     * <p>用 {@code /internal/**} 而非 MQ：与归集明细查询保持同一链路，
+     * 避免为一个低频事件引入新的消息契约。
+     */
+    private void reportCollectFailure(com.wuling.trade.entity.Refund refund, String failReason) {
+        if (serverInternalRestClient == null) {
+            log.error("归集失败但无内部调用客户端，垫付未入对账池 refundNo={} amount={} orderNo={}",
+                    refund.getRefundNo(), refund.getAmount(), refund.getOrderNo());
+            return;
+        }
+        try {
+            java.util.Map<String, Object> body = new java.util.HashMap<>();
+            body.put("orderNo", refund.getOrderNo());
+            body.put("refundNo", refund.getRefundNo());
+            body.put("amountFen", refund.getAmount());
+            body.put("failReason", failReason == null ? "归集失败（易宝未返回原因）" : failReason);
+            body.put("receivers", java.util.List.of());
+            serverInternalRestClient.post()
+                    .uri("/internal/yeepay/refund/collect-failure")
+                    .body(body)
+                    .retrieve()
+                    .body(java.util.Map.class);
+            log.warn("退款归集失败已入对账池 refundNo={} amount={} orderNo={} reason={}",
+                    refund.getRefundNo(), refund.getAmount(), refund.getOrderNo(), failReason);
+        } catch (Exception e) {
+            // 关键：不能吞掉这个信息。人工补录需要这些字段。
+            log.error("归集失败上报异常，需人工补录对账 refundNo={} orderNo={} amount={} reason={} err={}",
+                    refund.getRefundNo(), refund.getOrderNo(), refund.getAmount(),
+                    failReason, e.getMessage());
+        }
     }
 
     /**

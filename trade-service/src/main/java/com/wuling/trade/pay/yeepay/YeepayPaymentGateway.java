@@ -58,11 +58,26 @@ public class YeepayPaymentGateway implements PaymentGateway {
     public YeepayPaymentGateway(YeepayApiClient apiClient,
                                 YeepayProperties properties,
                                 ObjectMapper objectMapper,
-                                @Value("${app.wx.app-id:}") String appId) {
+                                @Value("${app.wx.app-id:}") String wxAppId) {
         this.apiClient = apiClient;
         this.properties = properties;
         this.objectMapper = objectMapper;
-        this.appId = appId;
+        // 优先用易宝专用 mini-app-id；未配置时回落到 app.wx.app-id（同一个小程序）。
+        // 独立配置的原因见 YeepayProperties#miniAppId 的注释。
+        this.appId = resolveAppId(properties.getMiniAppId(), wxAppId);
+    }
+
+    /**
+     * 解析实际使用的小程序 AppID。
+     *
+     * <p>易宝专用配置优先，其次回落登录用小程序 —— 两者通常是同一个小程序，
+     * 但分开配置便于将来对接商户自有小程序时不出错。
+     */
+    private static String resolveAppId(String yeepayMiniAppId, String wxAppId) {
+        if (yeepayMiniAppId != null && !yeepayMiniAppId.isBlank()) {
+            return yeepayMiniAppId.trim();
+        }
+        return wxAppId;
     }
 
     @Override
@@ -153,7 +168,7 @@ public class YeepayPaymentGateway implements PaymentGateway {
         YopResponse response = apiClient.post(PATH_ORDER, params);
         JsonNode root = parse(response);
         String code = text(root, "code");
-        if (!"OPR00000".equals(code)) {
+        if (!YeepayErrorCodes.isSuccess(code)) {
             log.warn("易宝建单失败 orderNo={} code={} msg={}",
                     orderNo, code, text(root, "message"));
             return null;
@@ -184,7 +199,7 @@ public class YeepayPaymentGateway implements PaymentGateway {
         YopResponse response = apiClient.post(PATH_PREPAY, params);
         JsonNode root = parse(response);
         String code = text(root, "code");
-        if (!"OPR00000".equals(code) && !"00000".equals(code)) {
+        if (!YeepayErrorCodes.isSuccess(code)) {
             log.warn("易宝预下单失败 orderNo={} code={} msg={}",
                     orderNo, code, text(root, "message"));
             return null;
@@ -246,21 +261,26 @@ public class YeepayPaymentGateway implements PaymentGateway {
             JsonNode root = parse(response);
             String code = text(root, "code");
             String status = text(root, "status");
-            if (!"OPR00000".equals(code)) {
+            if (!YeepayErrorCodes.isSuccess(code)) {
                 String message = text(root, "message");
                 log.warn("易宝退款未受理 orderNo={} refundNo={} code={} msg={}",
                         orderNo, refundNo, code, message);
-                // 归集不足类错误：平台需垫付重试（由上层决定）
-                boolean collectFailed = isCollectFailure(code, message);
+                // 归集不足类错误：分出去的钱收不回来，需平台垫付并记对账异常
+                boolean collectFailed = YeepayErrorCodes.isCollectFailure(code, message);
+                // 注意参数语义：第 4 个是 unknown，第 5 个才是 collectFailed。
+                // 归集失败是【明确失败】，绝不能标成 unknown ——
+                // 标成 unknown 会让调用方保留「退款中」等待查单，
+                // 而实际该单已确定失败，永远等不到结果，且垫付不入对账池。
                 return new RefundApplyResult(false, null,
-                        message == null ? "退款失败（" + code + "）" : message, collectFailed);
+                        message == null ? "退款失败（" + code + "）" : message,
+                        false, collectFailed);
             }
-            return new RefundApplyResult(true, text(root, "uniqueRefundNo"), null, false);
+            return new RefundApplyResult(true, text(root, "uniqueRefundNo"), null, false, false);
         } catch (Exception e) {
             log.error("易宝退款调用异常 orderNo={} refundNo={} err={}",
                     orderNo, refundNo, e.getMessage());
             // unknown=true：请求可能已到达易宝，不能直接判失败
-            return new RefundApplyResult(false, null, "退款请求异常：" + e.getMessage(), true);
+            return new RefundApplyResult(false, null, "退款请求异常：" + e.getMessage(), true, false);
         }
     }
 
@@ -283,27 +303,22 @@ public class YeepayPaymentGateway implements PaymentGateway {
     }
 
     /**
-     * 是否为「归集不足」类错误。
+     * 易宝回调不走「共享密钥 + HMAC 签名」这套机制，因此本方法不适用。
      *
-     * <p>命中时上层应改用 {@code refundAccountType=FUND_ACCOUNT}
-     * （平台账户垫付）重试，并记对账异常向经营者追偿。
+     * <p><b>为什么显式抛异常而不是 return false</b>：
+     * 易宝回调的保护手段是「数字信封解密」（RSA 加密随机密钥 + AES 加密业务数据
+     * + SHA256 签名），实现在 {@link YeepayNotifyService#decrypt}，
+     * 由 {@link YeepayNotifyController} 直接调用，不经过本方法。
+     *
+     * <p>若这里返回 false，未来有人按微信模式（先 verifyCallback 再解析）
+     * 调用本方法时，会得到一个「验签失败」的结论却查不到原因；
+     * 抛异常能立即暴露「调错了方法」这一事实。
      */
-    private boolean isCollectFailure(String code, String message) {
-        if ("OPR21033".equals(code) || "OPR26020".equals(code)) {
-            // 归集金额超限 / 账户余额不足
-            return true;
-        }
-        if (message == null) {
-            return false;
-        }
-        return message.contains("归集") || message.contains("余额不足")
-                || message.contains("分账退回金额超限");
-    }
-
     @Override
     public boolean verifyCallback(String payload, String signature) {
-        // 易宝回调走数字信封解密（见 YeepayNotifyService），不复用共享密钥模式
-        return false;
+        throw new UnsupportedOperationException(
+                "易宝回调使用数字信封解密（见 YeepayNotifyService#decrypt），"
+                        + "不走共享密钥签名校验，不应调用 verifyCallback");
     }
 
     // ---------------- 工具 ----------------

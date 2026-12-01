@@ -734,3 +734,52 @@ export async function savePlatformProfile(payload: {
   const res = await request<void>({ url: '/api/v1/admin/platform/profile', method: 'put', data: payload });
   return unwrap<void>(res);
 }
+
+// ---------------- 易宝支付配置（appKey / 商编 / 私钥） ----------------
+
+/**
+ * 易宝配置的只读视图。
+ *
+ * <p><b>私钥永不回显</b>：后端只返回 {@code privateKeyConfigured} 布尔值，
+ * 连密文都不返回。因此编辑时私钥输入框必须留空（留空表示不修改）。
+ */
+export interface YeepayConfig {
+  appKey?: string | null;
+  merchantNo?: string | null;
+  platformMerchantNo?: string | null;
+  yopPublicKey?: string | null;
+  /** 私钥是否已配置（true 时界面显示「已配置」，不显示内容） */
+  privateKeyConfigured?: boolean;
+}
+
+export async function fetchYeepayConfig(subjectId = 1): Promise<YeepayConfig> {
+  const res = await request<YeepayConfig>({
+    url: '/api/v1/admin/platform/yeepay',
+    method: 'get',
+    params: { subjectId }
+  });
+  return unwrap<YeepayConfig>(res);
+}
+
+/**
+ * 保存易宝配置。
+ *
+ * <p><b>privateKey 不传 = 不修改</b>：运营只想改商编时不必重新粘贴私钥。
+ * 这里刻意用「不传 undefined」而非传空串，与后端
+ * {@code if (privateKey != null)} 的判定保持一致。
+ *
+ * <p>后端会用 {@code APP_SENSITIVE_KEY} 对该私钥做 AES-256-GCM 加密；
+ * 未配置该环境变量时保存会被拒绝（见后端提示文案）。
+ */
+export async function saveYeepayConfig(payload: {
+  subjectId?: number;
+  appKey?: string;
+  merchantNo?: string;
+  platformMerchantNo?: string;
+  /** 明文私钥；不传表示不修改。PEM 头尾可保留，后端会自动清洗 */
+  privateKey?: string;
+  yopPublicKey?: string;
+}): Promise<YeepayConfig> {
+  const res = await request<YeepayConfig>({ url: '/api/v1/admin/platform/yeepay', method: 'put', data: payload });
+  return unwrap<YeepayConfig>(res);
+}

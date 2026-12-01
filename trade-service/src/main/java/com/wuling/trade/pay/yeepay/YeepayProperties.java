@@ -57,6 +57,19 @@ public class YeepayProperties {
     /** HTTP 超时（毫秒） */
     private int httpTimeoutMs = 8000;
 
+    /**
+     * 易宝小程序支付使用的 AppID。
+     *
+     * <p><b>为什么独立于 {@code app.wx.app-id}</b>：两者当前指向同一个小程序，
+     * 但语义不同 —— 前者是「易宝侧登记的小程序」，后者是「本项目登录/订阅消息用的
+     * 小程序」。若将来出现两个通道对接不同小程序（如商户自有小程序），
+     * 复用同一个配置会导致下单时 appId 与 openid 不匹配，
+     * 而易宝只会返回「商户产品未开通」这类难排查的错误。
+     *
+     * <p>缺省回落到 {@code app.wx.app-id}，保持既有部署行为不变。
+     */
+    private String miniAppId;
+
     /** 通道开关是否打开（仅看 channel 配置，不看密钥是否齐全）。 */
     public boolean isChannelEnabled() {
         return "yeepay".equalsIgnoreCase(channel == null ? "" : channel.trim());
@@ -188,5 +201,13 @@ public class YeepayProperties {
 
     public void setHttpTimeoutMs(int httpTimeoutMs) {
         this.httpTimeoutMs = httpTimeoutMs;
+    }
+
+    public String getMiniAppId() {
+        return miniAppId;
+    }
+
+    public void setMiniAppId(String miniAppId) {
+        this.miniAppId = miniAppId;
     }
 }

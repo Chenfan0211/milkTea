@@ -149,6 +149,21 @@ spring:
           predicates:
             - Path=/api/v1/app/workbench/store/*/products,/api/v1/app/workbench/store/*/products/**
 
+        # ---------- 易宝支付异步通知（第 17 期）----------
+        # 易宝回调 /api/v1/app/yeepay/notify/{pay|clearing|merchant|settle|refund}
+        # 的控制器在 trade-service（YeepayNotifyController），而不在 server。
+        #
+        # 为什么必须单独一条：下方 legacy-server 的 Path=/api/v1/** 是通配兜底，
+        # 会把回调吞到 server:8090；server 没有该端点，返回 404，
+        # 易宝收到非 SUCCESS 会按 5/10/15/30/240/600/2700/3600/14400 秒重试 9 次后放弃，
+        # 后果是「用户已付款但订单永久待支付」的资金级故障。
+        #
+        # 顺序敏感：必须排在 legacy-server 之前。
+        - id: trade-app-yeepay
+          uri: lb://wuling-trade-service
+          predicates:
+            - Path=/api/v1/app/yeepay/**
+
         # ---------- 单体兜底（尚未拆分的域：财务 / 主体 / 系统）----------
         - id: legacy-server
           uri: lb://wuling-server

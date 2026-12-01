@@ -227,6 +227,8 @@ app:
       divide-interval-ms: ${YEEPAY_DIVIDE_INTERVAL_MS:2500}
       sandbox: ${YEEPAY_SANDBOX:false}
       http-timeout-ms: ${YEEPAY_HTTP_TIMEOUT_MS:8000}
+      # 易宝小程序支付使用的 AppID；留空则回落到 app.wx.app-id（同一个小程序）
+      mini-app-id: ${YEEPAY_MINI_APP_ID:}
 
 # 提现出款补偿任务（PROCESSING 单主动查单）
 payout-reconcile:

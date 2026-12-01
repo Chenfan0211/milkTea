@@ -10,8 +10,12 @@ import { ref } from 'vue';
 import { useAdminStore } from '@/store/modules/admin';
 import { renderTag, statusMap, renderDateTime, formatFen } from '@/views/_shared/render';
 import { fetchPlatformProfile, savePlatformProfile } from '@/service/api/crud';
+import YeepayConfigEditor from './YeepayConfigEditor.vue';
 
 const store = useAdminStore();
+
+/** 易宝支付配置弹窗（全局唯一配置，与列表行无关）。 */
+const yeepayVisible = ref(false);
 
 // 平台配置（AppID/商户号来自专用接口，AppSecret 不回显）
 const platformProfile = ref<{ appId?: string | null; mchId?: string | null; secretConfigured?: boolean }>({});
@@ -56,7 +60,18 @@ const columns: DataTableColumns<any> = [
 ];
 
 const searchFields: SearchField[] = [{ key: 'name', label: '名称', placeholder: '名称' }];
-const toolbar: RowAction[] = [{ label: '新增平台主体', type: 'primary', modal: 'add' }];
+const toolbar: RowAction[] = [
+  { label: '新增平台主体', type: 'primary', modal: 'add' },
+  // 易宝支付配置是全局单例（固定 subjectId=1），所以放在工具栏而不是行操作里：
+  // 行操作会让人以为「只改这一行主体的配置」。
+  {
+    label: '易宝支付配置',
+    type: 'info',
+    handler: () => {
+      yeepayVisible.value = true;
+    }
+  }
+];
 const rowActions: RowAction[] = [
   { label: '编辑', type: 'primary', modal: 'edit' },
   {
@@ -152,7 +167,14 @@ const config: AdminListConfig = {
 </script>
 
 <template>
-  <AdminListPage :config="config" />
+  <div class="page-root">
+    <AdminListPage :config="config" />
+    <YeepayConfigEditor v-model:show="yeepayVisible" />
+  </div>
 </template>
 
-<style scoped></style>
+<style scoped>
+.page-root {
+  padding: 0;
+}
+</style>

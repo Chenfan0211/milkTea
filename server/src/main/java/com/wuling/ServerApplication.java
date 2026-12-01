@@ -28,8 +28,12 @@ import org.springframework.scheduling.annotation.EnableScheduling;
         "com.wuling.subject.onboard",
         "com.wuling.system.mapper",
         "com.wuling.finance.mapper",
-        // 易宝结算卡：PayoutAccountMapper
-        "com.wuling.finance.payee",
+        // 易宝结算卡：PayoutAccountMapper 已归入 finance.mapper。
+        // 注意：不能扫描 com.wuling.finance.payee 整个包 ——
+        // 该包同时包含 YeepaySettleCardPort 这类业务接口，
+        // MyBatis 会把它们也注册成 Mapper bean，
+        // 与 @Component 实现类冲突，启动期抛
+        // 「expected single matching bean but found 2」。
         "com.wuling.device.mapper"
 })
 public class ServerApplication {

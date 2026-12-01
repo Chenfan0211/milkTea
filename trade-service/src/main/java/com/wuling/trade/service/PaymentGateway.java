@@ -156,9 +156,32 @@ public interface PaymentGateway {
         return null;
     }
 
-    record RefundApplyResult(boolean accepted, String thirdRefundNo, String failReason, boolean unknown) {
+    /**
+     * 退款下单受理结果。
+     *
+     * @param accepted      三方是否受理（true 已受理；false 同步失败）
+     * @param thirdRefundNo 三方退款单号（受理成功时返回，可能为空）
+     * @param failReason    同步失败原因（accepted=false 时非空）
+     * @param unknown       请求结果未知（网络异常等，可能已到达三方）；
+     *                      为 true 时调用方必须保留退款中状态并查单，
+     *                      <b>不能</b>置失败或换号重试
+     * @param collectFailed 归集失败（易宝专属）：分出去的钱无法从经营者账户
+     *                      收回，需平台垫付。调用方必须记录对账异常以便追偿。
+     *                      与 {@code unknown} 完全独立——归集失败是
+     *                      <b>明确失败</b>，不是「结果未知」。
+     */
+    record RefundApplyResult(boolean accepted, String thirdRefundNo, String failReason,
+                             boolean unknown, boolean collectFailed) {
+
+        /** 兼容旧调用：既非 unknown 也非归集失败。 */
         public RefundApplyResult(boolean accepted, String thirdRefundNo, String failReason) {
-            this(accepted, thirdRefundNo, failReason, false);
+            this(accepted, thirdRefundNo, failReason, false, false);
+        }
+
+        /** 兼容四参调用（第三参为 unknown，非 collectFailed）。 */
+        public RefundApplyResult(boolean accepted, String thirdRefundNo, String failReason,
+                                 boolean unknown) {
+            this(accepted, thirdRefundNo, failReason, unknown, false);
         }
     }
 

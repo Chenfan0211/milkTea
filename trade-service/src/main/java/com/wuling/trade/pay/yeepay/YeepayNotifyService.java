@@ -39,11 +39,23 @@ public class YeepayNotifyService {
     private final org.springframework.beans.factory.ObjectProvider<
             com.wuling.trade.service.PaymentService> paymentServiceProvider;
 
+    /**
+     * 退款服务：易宝退款结果回调推进退款单终态。
+     *
+     * <p>同样用 ObjectProvider 延迟注入 —— RefundService 依赖
+     * PaymentGatewayResolver → YeepayPaymentGateway，直接注入会形成循环依赖。
+     */
+    private final org.springframework.beans.factory.ObjectProvider<
+            com.wuling.trade.service.RefundService> refundServiceProvider;
+
     public YeepayNotifyService(@Qualifier("serverInternalRestClient") RestClient serverInternalRestClient,
                                org.springframework.beans.factory.ObjectProvider<
-                                       com.wuling.trade.service.PaymentService> paymentServiceProvider) {
+                                       com.wuling.trade.service.PaymentService> paymentServiceProvider,
+                               org.springframework.beans.factory.ObjectProvider<
+                                       com.wuling.trade.service.RefundService> refundServiceProvider) {
         this.serverInternalRestClient = serverInternalRestClient;
         this.paymentServiceProvider = paymentServiceProvider;
+        this.refundServiceProvider = refundServiceProvider;
     }
 
     /**
@@ -67,7 +79,7 @@ public class YeepayNotifyService {
             return;
         }
         // 易宝支付成功状态：SUCCESS（其它如 FAIL / PROCESSING 不入账）
-        if (!"SUCCESS".equalsIgnoreCase(status)) {
+        if (!YeepayErrorCodes.PAY_STATUS_SUCCESS.equalsIgnoreCase(status)) {
             log.info("易宝支付通知非成功态，跳过入账 orderNo={} status={}", orderNo, status);
             return;
         }
@@ -165,6 +177,48 @@ public class YeepayNotifyService {
             // 转发失败时抛出让 controller 回 FAIL，易宝会重试
             throw new IllegalStateException("转发入网通知失败：" + e.getMessage(), e);
         }
+    }
+
+    /**
+     * 处理退款结果通知。
+     *
+     * <p><b>为什么必须转发到 RefundService</b>：易宝退款是异步的，
+     * 退款单创建后停在 REFUNDING，最终状态完全依赖本回调。
+     * 若本回调缺失（控制器无该端点 / 网关路由缺失），退款单会永久卡在
+     * REFUNDING，用户侧看到「退款中」永远不结束。
+     *
+     * <p><b>幂等</b>：{@code RefundService#onRefundResult} 内部先加订单行锁
+     * 再判断终态，重复通知会被识别为「已处理」直接跳过。
+     *
+     * <p><b>业务号对齐</b>：请求时用 {@code refundRequestId=refundNo}（见
+     * {@code YeepayPaymentGateway#refund}），因此回调里的
+     * {@code refundRequestId} 就是本地 refundNo，可直接用于定位退款单。
+     */
+    public void handleRefundNotify(JsonNode root, String plaintext) {
+        String refundNo = first(text(root, "refundRequestId"), text(root, "uniqueRefundNo"));
+        String status = first(text(root, "status"), text(root, "refundStatus"));
+        String uniqueRefundNo = text(root, "uniqueRefundNo");
+        if (refundNo == null || refundNo.isBlank()) {
+            log.warn("易宝退款通知缺少 refundRequestId plaintext={}", plaintext);
+            return;
+        }
+        // 易宝退款状态：SUCCESS 成功；FAILED/ABNORMAL/CLOSED 失败；PROCESSING 处理中不入终态
+        boolean success = YeepayErrorCodes.REFUND_STATUS_SUCCESS.equalsIgnoreCase(status);
+        boolean finalFailed = YeepayErrorCodes.isRefundFinalFailure(status);
+        if (!success && !finalFailed) {
+            log.info("易宝退款通知非终态，保持退款中 refundNo={} status={}", refundNo, status);
+            return;
+        }
+        com.wuling.trade.service.RefundService refundService =
+                refundServiceProvider.getIfAvailable();
+        if (refundService == null) {
+            throw new IllegalStateException("RefundService 不可用，无法推进退款状态");
+        }
+        String failReason = success ? null
+                : first(text(root, "failReason"), "易宝退款状态：" + status);
+        refundService.onRefundResult(refundNo, success, failReason);
+        log.info("易宝退款通知已处理 refundNo={} status={} uniqueRefundNo={}",
+                refundNo, status, uniqueRefundNo);
     }
 
     private String text(JsonNode node, String field) {

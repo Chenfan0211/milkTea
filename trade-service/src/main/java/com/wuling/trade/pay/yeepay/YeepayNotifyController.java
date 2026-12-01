@@ -169,6 +169,39 @@ public class YeepayNotifyController {
         }
     }
 
+    /**
+     * 退款结果通知。
+     *
+     * <p><b>为什么必须有这个端点</b>：{@code YeepayPaymentGateway#refund} 请求时
+     * 传的 {@code notifyUrl} 就是 {@code /api/v1/app/yeepay/notify/refund}。
+     * 端点缺失会导致易宝退款通知 404 → 重试 9 次后放弃 →
+     * 退款单永久停在 REFUNDING（用户侧「退款中」永不结束）。
+     *
+     * <p>报文里的 {@code refundRequestId} 即本地 refundNo（请求时用该值作为
+     * {@code refundRequestId}），据此定位退款单并推进终态。
+     */
+    @PostMapping(value = "/refund", produces = MediaType.TEXT_PLAIN_VALUE)
+    public ResponseEntity<String> refundNotify(
+            @RequestParam(value = "response", required = false) String response,
+            @RequestParam(value = "customerIdentification", required = false) String appKey) {
+        String plaintext;
+        try {
+            plaintext = notifyService.decrypt(response, appKey);
+        } catch (Exception e) {
+            log.warn("易宝退款通知解密失败：{}", e.getMessage());
+            return ResponseEntity.ok("FAIL");
+        }
+        try {
+            JsonNode root = objectMapper.readTree(plaintext);
+            notifyService.handleRefundNotify(root, plaintext);
+            return ResponseEntity.ok("SUCCESS");
+        } catch (Exception e) {
+            // 推进失败必须回 FAIL 让易宝重试，否则退款会卡在 REFUNDING
+            log.error("易宝退款通知处理失败 err={}", e.getMessage(), e);
+            return ResponseEntity.ok("FAIL");
+        }
+    }
+
     private String text(JsonNode node, String field) {
         JsonNode value = node.path(field);
         return value.isMissingNode() || value.isNull() ? null : value.asText();

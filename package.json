@@ -30,6 +30,7 @@
     "build": "node scripts/sync-admin-images.mjs && node scripts/sync-benefit-icons.mjs && node scripts/generate-iconify-offline.mjs && vite build --mode prod",
     "build:prod-ip": "node scripts/sync-admin-images.mjs && node scripts/sync-benefit-icons.mjs && node scripts/generate-iconify-offline.mjs && vite build --mode prod-ip",
     "build:test": "node scripts/sync-admin-images.mjs && node scripts/generate-iconify-offline.mjs && vite build --mode test",
+    "build:test-180": "node scripts/sync-admin-images.mjs && node scripts/sync-benefit-icons.mjs && node scripts/generate-iconify-offline.mjs && vite build --mode test-180",
     "check:vue-root": "node scripts/vue-single-root.test.mjs",
     "cleanup": "sa cleanup",
     "commit": "sa git-commit",
