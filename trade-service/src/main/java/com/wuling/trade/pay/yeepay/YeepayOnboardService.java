@@ -104,13 +104,18 @@ public class YeepayOnboardService {
         }
     }
 
-    /** 查询入驻进度。 */
+    /** 查询入驻进度。
+     *
+     * <p><b>必须用 GET</b>：2026-12-02 实测，该接口用 POST 会返回
+     * {@code 40029 sys.limit.http-method http请求方法受限}，
+     * 改用 GET 后能通过网关校验进入业务处理。
+     */
     public OnboardQueryResult query(String requestNo) {
         Map<String, String> params = new HashMap<>();
         params.put("requestNo", requestNo);
         params.put("parentMerchantNo", requireParentMerchantNo());
         try {
-            YopResponse response = apiClient.post(PATH_QUERY, params);
+            YopResponse response = apiClient.get(PATH_QUERY, params);
             JsonNode root = parse(response);
             return new OnboardQueryResult(
                     text(root, "applicationStatus"),

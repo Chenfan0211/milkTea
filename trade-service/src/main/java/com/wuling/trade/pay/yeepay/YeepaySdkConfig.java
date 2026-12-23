@@ -49,6 +49,8 @@ public class YeepaySdkConfig {
 
     public YeepaySdkConfig(YeepayProperties properties) {
         this.properties = properties;
+        // 第一次请求会下载平台证书并解析业务响应，必须先换掉不兼容 Jackson 2.17 的反序列化器
+        YopJacksonCompat.install();
     }
 
     /**
@@ -144,12 +146,93 @@ public class YeepaySdkConfig {
 
             YopCredentialsProvider credentialsProvider =
                     new FixedCredentialsProvider(appKey, privateKey, certType);
+
+            // ---------- 平台公钥注入（关键）----------
+            // 为什么必须显式注入：SDK 默认走 YopFilePlatformCredentialsProvider，
+            // 它会先找本地 /tmp/yop/certs/*.cer，找不到就远程下载
+            // /rest/v2.0/yop/platform/certs。而该接口的响应体是 JSON 对象，
+            // SDK 4.4.15 的 KeepAsRawStringDeserializer 期望字符串，
+            // 反序列化直接抛 IllegalArgumentException，导致所有易宝调用失败。
+            //
+            // 用 CertStoreType.STRING 把运营配置的平台公钥直接交给 SDK，
+            // 彻底跳过「找文件 + 下载证书」两步。
+            //
+            // 注意：必须用 Registery 全局注册（见下），
+            // Sm2Enhancer 内部走静态查找，builder 的 withYopSdkConfigProvider 不生效。
+            String yopPublicKey = properties.getYopPublicKey();
+            if (yopPublicKey == null || yopPublicKey.isBlank()) {
+                log.warn("易宝平台公钥未配置，SDK 将尝试远程下载证书。"
+                        + "若出现 KeepAsRawStringDeserializer 异常，请在运营后台补填「易宝平台公钥」。");
+            } else {
+                registerPlatformPublicKey(appKey, yopPublicKey, certType);
+            }
+
             YopClient client = YopClientBuilder.builder()
                     .withCredentialsProvider(credentialsProvider)
                     .build();
-            log.info("易宝 YopClient 已创建 appKey={} certType={} sandbox={}",
-                    maskAppKey(appKey), certType, properties.isSandbox());
+            log.info("易宝 YopClient 已创建 appKey={} certType={} sandbox={} 平台公钥={}",
+                    maskAppKey(appKey), certType, properties.isSandbox(),
+                    yopPublicKey == null || yopPublicKey.isBlank() ? "未配置" : "已注入");
             return client;
+        }
+
+        /**
+         * 把平台公钥以 STRING 方式注入 SDK 的全局配置。
+         *
+         * <p><b>为什么用 Registry 而非 builder</b>：
+         * {@code Sm2Enhancer#enhance} 在加密选项初始化线程里调用
+         * {@code YopBasePlatformCredentialsProvider#getSm2Credentials}，
+         * 后者通过 {@code YopSdkConfigProviderRegistry.getProvider()} 静态获取配置。
+         * builder 上的 {@code withYopSdkConfigProvider} 只影响请求链路，
+         * 覆盖不到这个线程，必须用静态 Registry 注册。
+         *
+         * <p><b>幂等</b>：重复注册只是替换同一个 provider 实例，无副作用。
+         */
+        private void registerPlatformPublicKey(String appKey, String yopPublicKey,
+                                               CertTypeEnum certType) {
+            try {
+                com.yeepay.yop.sdk.config.provider.file.YopCertConfig certConfig =
+                        new com.yeepay.yop.sdk.config.provider.file.YopCertConfig();
+                certConfig.setStoreType(
+                        com.yeepay.yop.sdk.config.enums.CertStoreType.STRING);
+                certConfig.setCertType(certType);
+                certConfig.setAppKey(appKey);
+                certConfig.setValue(yopPublicKey);
+
+                com.yeepay.yop.sdk.config.YopSdkConfig sdkConfig =
+                        new com.yeepay.yop.sdk.config.YopSdkConfig();
+                sdkConfig.setServerRoot(properties.isSandbox()
+                        ? "https://sandbox.yeepay.com/yop-center"
+                        : "https://openapi.yeepay.com/yop-center");
+                sdkConfig.setYopPublicKey(
+                        new com.yeepay.yop.sdk.config.provider.file.YopCertConfig[]{ certConfig });
+
+                // 禁用证书存储：避免任何文件读写与远程下载
+                com.yeepay.yop.sdk.config.provider.file.YopCertStore certStore =
+                        new com.yeepay.yop.sdk.config.provider.file.YopCertStore();
+                certStore.setEnable(false);
+                sdkConfig.setYopCertStore(certStore);
+
+                com.yeepay.yop.sdk.base.config.provider.YopFixedSdkConfigProvider provider =
+                        new com.yeepay.yop.sdk.base.config.provider.YopFixedSdkConfigProvider() {
+                            @Override
+                            protected com.yeepay.yop.sdk.config.YopSdkConfig loadSdkConfig() {
+                                return sdkConfig;
+                            }
+
+                            @Override
+                            public void removeConfig(String key) {
+                                // 固定配置，无需移除
+                            }
+                        };
+                com.yeepay.yop.sdk.base.config.provider.YopSdkConfigProviderRegistry
+                        .registerProvider(provider);
+                log.info("易宝平台公钥已注入 SDK（storeType=STRING certType={}）", certType);
+            } catch (Exception e) {
+                // 注入失败不应阻断启动：降级到 SDK 默认行为（远程下载），
+                // 让真正的错误在首次调用时以业务错误形式暴露。
+                log.error("易宝平台公钥注入失败，将回退到 SDK 默认的证书下载：{}", e.getMessage());
+            }
         }
 
         /** 把反射/SPI 缺失这类「环境问题」转成可操作的提示，而不是暴露堆栈。 */
