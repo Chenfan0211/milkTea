@@ -264,25 +264,24 @@ class ImageStorageServiceTest {
     }
 
     @Test
-    void storeJpegKeepsServerReencodedFileWithinFiveHundredKilobytes() throws IOException {
+    void storeJpegKeepsServerReencodedFileWithinOneMegabyte() throws IOException {
         byte[] original = noisyJpegBytes(1200, 900);
         assertTrue(original.length > 500 * 1024, "测试样本必须大于 500KB");
 
         StoredImage stored = service.store("large.jpg", original, "image/jpeg");
 
-        assertTrue(stored.size() <= 500 * 1024,
-                "服务端重编码后应控制在 500KB 内，实际=" + stored.size());
+        assertTrue(stored.size() <= 1 * 1024 * 1024,
+                "服务端重编码后应控制在 1MB 内，实际=" + stored.size());
     }
 
     @Test
-    void storePngKeepsServerReencodedFileWithinFiveHundredKilobytes() throws IOException {
-        byte[] original = noisyPngBytes(900, 900);
+    void storeRejectsPngStillOverOneMegabyteAfterMaxCompression() throws IOException {
+        // 随机噪点 PNG 无法有效压缩，缩到 80% 尺寸后仍远超 1MB，应被拒绝
+        byte[] original = noisyPngBytes(2000, 2000);
         assertTrue(original.length > 500 * 1024, "测试样本必须大于 500KB");
 
-        StoredImage stored = service.store("large.png", original, "image/png");
-
-        assertTrue(stored.size() <= 500 * 1024,
-                "PNG 服务端重编码后应控制在 500KB 内，实际=" + stored.size());
+        assertThrows(InvalidFileException.class,
+                () -> service.store("large.png", original, "image/png"));
     }
 
     @Test

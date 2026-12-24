@@ -119,7 +119,7 @@ function moveImage(index: number, offset: number) {
       <NButton dashed type="primary" :loading="uploading" :disabled="disabled || reachedLimit">添加商品主图</NButton>
     </NUpload>
     <div class="gallery-hint">
-      最多 {{ MAX_GALLERY_IMAGES }} 张，第一张自动作为封面；单张原图不超过 5MB，超过 500KB 自动压缩。
+      最多 {{ MAX_GALLERY_IMAGES }} 张，第一张自动作为封面；单张原图不超过 5MB，超过 500KB 自动压缩至 1MB 内。
     </div>
   </div>
 </template>

@@ -58,7 +58,7 @@ function installImageCanvasMock(
   };
 }
 
-test('首页大 PNG 缩到尺寸范围内并作为不超过 500KB 的 JPG 上传', async () => {
+test('首页大 PNG 缩到尺寸范围内并作为不超过 1MB 的 JPG 上传', async () => {
   const mock = installImageCanvasMock((width, height, quality) => Math.round(width * height * quality * 0.4));
   try {
     const source = new File([new Uint8Array(2 * 1024 * 1024)], 'banner.png', { type: 'image/png' });
@@ -81,9 +81,10 @@ test('首页大 PNG 缩到尺寸范围内并作为不超过 500KB 的 JPG 上传
   }
 });
 
-test('我的页图片若质量调整仍超限则继续缩小尺寸', async () => {
+test('我的页图片质量调整仍超限时缩小到原尺寸 80%', async () => {
+  // 系数 3.0 使 dim=1 下所有质量档仍超 1MB，触发 dim=0.8（80%）缩小
   const mock = installImageCanvasMock(
-    (width, height, quality) => Math.round(width * height * 2.2 * quality),
+    (width, height, quality) => Math.round(width * height * 3.0 * quality),
     3000,
     675
   );
@@ -91,7 +92,9 @@ test('我的页图片若质量调整仍超限则继续缩小尺寸', async () =>
     const source = new File([new Uint8Array(2 * 1024 * 1024)], 'profile.jpg', { type: 'image/jpeg' });
     const result = await compressBannerImage(source, { maxWidth: 1420, maxHeight: 320 });
     assert.ok(result.size <= MAX_ADMIN_IMAGE_BYTES);
+    // 缩到 80% 后宽约为 1420*0.8 = 1136，明显小于原基准宽
     assert.ok(mock.getSize().width < 1420);
+    assert.ok(mock.getSize().width >= 1100);
   } finally {
     mock.restore();
   }
@@ -115,7 +118,7 @@ test('超过 500KB 的长图先降质量并保持原始像素尺寸', async () =
   }
 });
 
-test('质量下限仍超限时只小比例缩小，并保留至少 70% 长边', async () => {
+test('质量下限仍超限时最多缩小到 80% 长边', async () => {
   const mock = installImageCanvasMock(
     (width, height, quality) => Math.round(width * height * 0.1 * quality),
     3000,
@@ -125,8 +128,23 @@ test('质量下限仍超限时只小比例缩小，并保留至少 70% 长边', 
     const source = new File([new Uint8Array(2 * 1024 * 1024)], 'complex.jpg', { type: 'image/jpeg' });
     const result = await compressAdminImage(source);
     assert.ok(result.size <= MAX_ADMIN_IMAGE_BYTES);
-    assert.ok(mock.getSize().width >= 2100);
-    assert.ok(mock.getSize().height >= 2800);
+    assert.ok(mock.getSize().width >= 2400);
+    assert.ok(mock.getSize().height >= 3200);
+  } finally {
+    mock.restore();
+  }
+});
+
+test('压缩到 80% 尺寸且 85% 质量仍超 1MB 时拒绝上传', async () => {
+  // 系数 0.5 使得 80% 尺寸下最低质量仍远超 1MB
+  const mock = installImageCanvasMock(
+    (width, height, quality) => Math.round(width * height * 0.5 * quality),
+    3000,
+    4000
+  );
+  try {
+    const source = new File([new Uint8Array(2 * 1024 * 1024)], 'complex.jpg', { type: 'image/jpeg' });
+    await assert.rejects(() => compressAdminImage(source), /1MB/);
   } finally {
     mock.restore();
   }

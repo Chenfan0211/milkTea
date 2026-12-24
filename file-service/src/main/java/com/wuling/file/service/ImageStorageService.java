@@ -52,7 +52,7 @@ public class ImageStorageService {
             Pattern.compile("^[0-9a-f]{32}\\.(jpg|png)$");
     private static final String JPEG_MIME = "image/jpeg";
     private static final String PNG_MIME = "image/png";
-    private static final long STORAGE_TARGET_BYTES = 500 * 1024L;
+    private static final long STORAGE_TARGET_BYTES = 1 * 1024 * 1024L;
     private static final String VARIANT_DIRECTORY = ".variants";
 
     private final Path storageRoot;
@@ -478,7 +478,7 @@ public class ImageStorageService {
     private byte[] reencodeForStorage(BufferedImage image, FileType type) {
         String format = JPEG_MIME.equals(type.mimeType()) ? "jpeg" : "png";
         return compressToTarget(image, format, image.getWidth(), image.getHeight(),
-                STORAGE_TARGET_BYTES, true);
+                STORAGE_TARGET_BYTES);
     }
 
     private byte[] encodeVariant(BufferedImage image, String extension,
@@ -491,42 +491,60 @@ public class ImageStorageService {
                 (double) maxHeight / image.getHeight()));
         int width = Math.max(1, (int) Math.round(image.getWidth() * scale));
         int height = Math.max(1, (int) Math.round(image.getHeight() * scale));
-        return compressToTarget(image, format, width, height, variant.targetBytes(), false);
+        return compressToTarget(image, format, width, height, variant.targetBytes());
     }
 
     /**
-     * 先降质量，再按 10% 步长缩小，优先保留尽可能高的分辨率。
+     * 压缩到目标体积：质量按 95% → 90% → 85% 逐档降低，尺寸最多缩到原图 80%。
+     *
+     * <p>压缩策略：先以最高质量（95%）按原始尺寸重编码，若体积不超过目标
+     * （targetBytes）直接返回；否则外层按尺寸档（100%、80%）缩小，内层按质量档
+     * 逐档降低，找到第一个体积不超过目标的产物即返回。
+     *
+     * <p>压缩到 80% + 85% 仍超过目标时，抛出异常拒绝（fail-closed）。
      */
     private byte[] compressToTarget(BufferedImage source, String format, int initialWidth,
-                                    int initialHeight, long targetBytes,
-                                    boolean preserveExistingDimensions) {
-        double[] dimensions = preserveExistingDimensions
-                ? new double[]{1.0, 0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3}
-                : new double[]{1.0, 0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3};
-        float[] jpegQualities = new float[]{0.86f, 0.78f, 0.7f, 0.62f, 0.54f, 0.46f};
-        byte[] smallest = null;
+                                    int initialHeight, long targetBytes) {
+        // 先以最高质量按原始尺寸重编码，体积未超目标则无需降质压缩
+        byte[] baseline = encodeAt(source, format, initialWidth, initialHeight, null);
+        if (baseline.length <= targetBytes) {
+            return baseline;
+        }
+
+        double[] dimensions = new double[]{1.0, 0.8};
+        float[] jpegQualities = new float[]{0.95f, 0.9f, 0.85f};
 
         for (double dimension : dimensions) {
             int width = Math.max(1, (int) Math.round(initialWidth * dimension));
             int height = Math.max(1, (int) Math.round(initialHeight * dimension));
-            BufferedImage resized = resize(source, width, height, "jpeg".equals(format));
             if ("jpeg".equals(format)) {
                 for (float quality : jpegQualities) {
-                    byte[] encoded = encodeJpeg(resized, quality);
-                    smallest = smaller(smallest, encoded);
+                    byte[] encoded = encodeAt(source, format, width, height, quality);
                     if (encoded.length <= targetBytes) {
                         return encoded;
                     }
                 }
             } else {
-                byte[] encoded = encodePng(resized);
-                smallest = smaller(smallest, encoded);
+                byte[] encoded = encodeAt(source, format, width, height, null);
                 if (encoded.length <= targetBytes) {
                     return encoded;
                 }
             }
         }
-        return smallest == null ? new byte[0] : smallest;
+
+        throw new InvalidFileException("图片压缩后仍超过 1MB，请更换图片");
+    }
+
+    /** 按指定尺寸（可选质量）重编码；尺寸与源一致时不额外缩放。 */
+    private static byte[] encodeAt(BufferedImage source, String format, int width, int height,
+                                   Float quality) {
+        BufferedImage target = (width == source.getWidth() && height == source.getHeight())
+                ? source
+                : resize(source, width, height, "jpeg".equals(format));
+        if ("jpeg".equals(format)) {
+            return encodeJpeg(target, quality == null ? 0.95f : quality);
+        }
+        return encodePng(target);
     }
 
     private static BufferedImage resize(BufferedImage source, int width, int height,
@@ -577,10 +595,6 @@ public class ImageStorageService {
         } catch (IOException e) {
             throw new InvalidFileException("图片重新编码失败");
         }
-    }
-
-    private static byte[] smaller(byte[] current, byte[] candidate) {
-        return current == null || candidate.length < current.length ? candidate : current;
     }
 
     private static String mimeTypeFor(String extension) {

@@ -1,8 +1,10 @@
-export const MAX_ADMIN_IMAGE_BYTES = 500 * 1024;
+export const MAX_ADMIN_IMAGE_BYTES = 1 * 1024 * 1024;
 export const MAX_ADMIN_SOURCE_BYTES = 5 * 1024 * 1024;
+/** 触发压缩的体积阈值：图片超过该值才进行压缩 */
+const COMPRESS_THRESHOLD_BYTES = 500 * 1024;
 
-const QUALITIES = [0.92, 0.84, 0.76, 0.68, 0.6, 0.52];
-const DIMENSION_FACTORS = [1, 0.9, 0.8, 0.7];
+const QUALITIES = [0.95, 0.9, 0.85];
+const DIMENSION_FACTORS = [1, 0.8];
 
 export interface AdminImageCompressionOptions {
   maxWidth?: number;
@@ -59,7 +61,8 @@ export async function compressAdminImage(file: File, options: AdminImageCompress
   if (file.size > MAX_ADMIN_SOURCE_BYTES) throw new Error('原图不能超过 5MB');
 
   const targetBytes = options.targetBytes ?? MAX_ADMIN_IMAGE_BYTES;
-  if (file.size <= targetBytes && !options.maxWidth && !options.maxHeight) return file;
+  // 未指定最大宽高且体积未超过压缩阈值（500KB）时，不进行压缩
+  if (file.size <= COMPRESS_THRESHOLD_BYTES && !options.maxWidth && !options.maxHeight) return file;
 
   const image = await loadImage(file);
   if (image.naturalWidth < (options.minWidth || 0) || image.naturalHeight < (options.minHeight || 0)) {
@@ -73,7 +76,8 @@ export async function compressAdminImage(file: File, options: AdminImageCompress
   );
   const baseWidth = Math.max(1, Math.floor(image.naturalWidth * ratio));
   const baseHeight = Math.max(1, Math.floor(image.naturalHeight * ratio));
-  if (file.size <= targetBytes && ratio === 1) return file;
+  // 体积未超压缩阈值（500KB）且无需缩放时，直接返回原图
+  if (file.size <= COMPRESS_THRESHOLD_BYTES && ratio === 1) return file;
 
   const canvas = document.createElement('canvas');
   const context = canvas.getContext('2d');
@@ -106,5 +110,5 @@ export async function compressAdminImage(file: File, options: AdminImageCompress
     }
   }
 
-  throw new Error('图片压缩后仍超过 500KB，请换一张图片');
+  throw new Error('图片压缩后仍超过 1MB，请换一张图片');
 }
