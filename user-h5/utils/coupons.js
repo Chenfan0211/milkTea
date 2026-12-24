@@ -191,7 +191,7 @@ function buildValidityPeriod(now) {
 
 function buildCouponFromProduct(product, quantity, now, seq) {
   const dateTime = now.getTime();
-  const name = product.name || '时光币兑换券';
+  const name = product.name || '时光值兑换券';
   return {
     id: `coupon-exchange-${dateTime}-${seq}`,
     quantity: quantity || 1,
@@ -213,7 +213,7 @@ function buildCouponFromProduct(product, quantity, now, seq) {
     usageTime: '00:00:00~23:59:59',
     paymentRestriction: '',
     description: product.description || '兑换所得优惠券，请在有效期内使用。',
-    source: '时光币兑换',
+    source: '时光值兑换',
     expanded: false
   };
 }

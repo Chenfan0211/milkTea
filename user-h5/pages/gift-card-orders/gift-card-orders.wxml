@@ -71,7 +71,7 @@
           <view class="gift-order-card__main">
             <image class="gift-order-card__image" src="{{item.coverImage}}" mode="aspectFill" />
             <view class="gift-order-card__amount">
-              <text class="gift-order-card__price">{{item.isExchange ? item.amountText + ' 时光币' : '¥' + item.amountText}}</text>
+              <text class="gift-order-card__price">{{item.isExchange ? item.amountText + ' 时光值' : '¥' + item.amountText}}</text>
             </view>
           </view>
 

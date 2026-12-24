@@ -116,7 +116,7 @@ function ensureEntryLogin(options = {}) {
         // 前者会把 /me 的结果写入本地资料缓存，后者只校验 token 有效性、丢弃响应。
         // 历史 bug：这里原用 api.fetchUserProfile()，导致「启动即登录」这条主路径
         // 从不写入用户资料 -> profile.points 一直是空壳的 0
-        // -> 「我的」页时光币显示 0（后端明明有值）。见 app_user.points。
+        // -> 「我的」页时光值显示 0（后端明明有值）。见 app_user.points。
         if (state.hasToken) {
           // 经营角色（门店/投资人/资源方）以后端 /roles/mine 为准：
           // 冷启动同步一次，让「我的」页一进来就能显示门店身份徽章与门店功能。

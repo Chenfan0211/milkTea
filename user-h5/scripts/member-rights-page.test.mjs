@@ -104,10 +104,10 @@ assert.ok(
 );
 assert.ok(panelWxml.includes('item.mutedIcon'), '未达成等级特权图标必须切换到灰色图标');
 
-// 页面必须移除旧的成长值渠道与时光币规则区块
+// 页面必须移除旧的成长值渠道与时光值规则区块
 for (const [label, wxml] of [['会员权益页', rightsWxml]]) {
   assert.ok(!wxml.includes('消费杯数成长值'), `${label}不得展示消费杯数渠道`);
-  assert.ok(!wxml.includes('pointsEarningRules'), `${label}不得展示时光币获取方式区块`);
+  assert.ok(!wxml.includes('pointsEarningRules'), `${label}不得展示时光值获取方式区块`);
 }
 
 // 我的页入口

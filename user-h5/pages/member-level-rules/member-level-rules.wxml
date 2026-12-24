@@ -3,7 +3,7 @@
 
   <scroll-view class="level-rules-scroll" scroll-y show-scrollbar="{{false}}">
     <view class="level-rules-content" aria-role="article" aria-label="会员等级说明">
-      <text class="level-rules-intro">下单实付金额每 1 元累积 1 成长值，成长值决定会员等级；同时每 1 元可获得 1 时光币。</text>
+      <text class="level-rules-intro">下单实付金额每 1 元累积 1 成长值，成长值决定会员等级；同时每 1 元可获得 1 时光值。</text>
 
       <view
         wx:for="{{levels}}"

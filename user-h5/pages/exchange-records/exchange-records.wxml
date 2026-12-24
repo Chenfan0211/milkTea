@@ -30,7 +30,7 @@
           </view>
         </view>
         <view class="exchange-record__side">
-          <text class="exchange-record__points">-{{item.points}}时光币</text>
+          <text class="exchange-record__points">-{{item.points}}时光值</text>
           <text class="exchange-record__status">{{item.statusLabel}}</text>
         </view>
       </view>
@@ -41,7 +41,7 @@
       variant="illustration"
       icon="/assets/images/3x/points-empty.jpg"
       title="暂无兑换记录"
-      description="去时光币商城看看可以兑换的好物"
+      description="去时光值商城看看可以兑换的好物"
     />
 
     <view class="exchange-records-safe"></view>

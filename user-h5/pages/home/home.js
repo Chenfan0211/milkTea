@@ -107,13 +107,8 @@ Page(
         );
         return;
       }
-      if (id === 'points-mall') {
-        loginGuard.requireLogin(
-          () => {
-            wx.navigateTo({ url: '/pages/points-mall/points-mall' });
-          },
-          { reason: '登录后即可兑换时光币好礼' }
-        );
+      if (id === 'mall') {
+        wx.navigateTo({ url: '/packageMall/pages/home/home' });
         return;
       }
       // 客服入口：与「我的」页 service 入口跳转保持一致（同一路径、同样不做登录拦截）。

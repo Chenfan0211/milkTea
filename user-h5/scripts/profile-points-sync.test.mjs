@@ -8,9 +8,9 @@ const require = createRequire(import.meta.url);
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 /**
- * 「我的」页时光币与真实余额一致性回归。
+ * 「我的」页时光值与真实余额一致性回归。
  *
- * 真实故障：签到 / 兑换后进「时光币商城」看到的是新余额，
+ * 真实故障：签到 / 兑换后进「时光值商城」看到的是新余额，
  * 退回「我的」页仍显示旧值（截图：商城与卡片对不上）。
  *
  * 根因两层：
@@ -111,7 +111,7 @@ const pointsAfterRemote = page.data.stats.find(item => item.id === 'points').val
 assert.equal(
   pointsAfterRemote,
   REMOTE_POINTS,
-  '远端资料返回后，「我的」页时光币必须刷新为服务端真实值（不得停留在本地旧值）'
+  '远端资料返回后，「我的」页时光值必须刷新为服务端真实值（不得停留在本地旧值）'
 );
 assert.equal(appObj.globalData.points, REMOTE_POINTS, '远端返回后 globalData.points 必须同步为真实值，供其它页面读取');
 assert.equal(getPoints(), REMOTE_POINTS, 'getPoints() 必须返回服务端真实值，不得被旧缓存覆盖');
@@ -131,8 +131,8 @@ unsubscribe();
 
 // ---------- 用例 3：商城页余额必须跟随广播 ----------
 const mallDefinition = fs.readFileSync(path.join(root, 'pages/points-mall/points-mall.js'), 'utf8');
-assert.ok(mallDefinition.includes('subscribePoints'), '时光币商城必须订阅时光币广播，否则跨页余额不一致');
-assert.ok(mallDefinition.includes('notifyPointsChanged'), '时光币商城远端刷新后必须广播余额');
+assert.ok(mallDefinition.includes('subscribePoints'), '时光值商城必须订阅时光值广播，否则跨页余额不一致');
+assert.ok(mallDefinition.includes('notifyPointsChanged'), '时光值商城远端刷新后必须广播余额');
 
 // ---------- 用例 4：源码契约（防止再次漏掉远端回填） ----------
 const profileSource = fs.readFileSync(path.join(root, 'pages/profile/profile.js'), 'utf8');
@@ -144,9 +144,9 @@ assert.ok(
 );
 
 const signinSource = fs.readFileSync(path.join(root, 'pages/points-signin/points-signin.js'), 'utf8');
-assert.ok(signinSource.includes('notifyPointsChanged'), '签到发放时光币后必须广播，否则其它页面显示旧余额');
+assert.ok(signinSource.includes('notifyPointsChanged'), '签到发放时光值后必须广播，否则其它页面显示旧余额');
 
 const exchangeSource = fs.readFileSync(path.join(root, 'pages/points-exchange/points-exchange.js'), 'utf8');
-assert.ok(exchangeSource.includes('notifyPointsChanged'), '兑换扣减时光币后必须回写并广播（历史缺口：完全没回写）');
+assert.ok(exchangeSource.includes('notifyPointsChanged'), '兑换扣减时光值后必须回写并广播（历史缺口：完全没回写）');
 
-console.log('「我的」页时光币一致性与广播测试通过');
+console.log('「我的」页时光值一致性与广播测试通过');

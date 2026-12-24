@@ -45,7 +45,7 @@ App({
     orderMode: 'pickup',
     menuTabId: 'classic',
     points: 0,
-    // 时光币变更订阅者（页面 onLoad 注册、onUnload 注销）
+    // 时光值变更订阅者（页面 onLoad 注册、onUnload 注销）
     pointsListeners: [],
     signedDates: [],
     continuousDays: 0,
@@ -60,9 +60,9 @@ App({
     loginError: ''
   },
   /**
-   * 订阅时光币变更。页面 onLoad 调用，返回取消订阅函数（onUnload 时执行）。
+   * 订阅时光值变更。页面 onLoad 调用，返回取消订阅函数（onUnload 时执行）。
    *
-   * 用于解决「签到 / 兑换后，其它页面仍显示旧时光币」的问题：
+   * 用于解决「签到 / 兑换后，其它页面仍显示旧时光值」的问题：
    * 所有余额变更统一经 utils/points.notifyPointsChanged() 广播，
    * 页面按需刷新，而不是各自读各自缓存的快照。
    *
@@ -79,7 +79,7 @@ App({
   },
 
   /**
-   * 广播时光币变更（由 utils/points.notifyPointsChanged 调用）。
+   * 广播时光值变更（由 utils/points.notifyPointsChanged 调用）。
    *
    * 订阅者异常不得中断其它订阅者，逐个 try/catch 隔离。
    */

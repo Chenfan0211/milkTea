@@ -26,7 +26,7 @@ import static org.mockito.Mockito.verify;
  * 积分获取规则写入守卫测试。
  *
  * <p><b>背景</b>：reward 原先是一段文本（如 '+3币/人'），数字埋在字符串里，
- * 无法用于「按规则发放时光币」。V58 把奖励拆成结构化数字后，
+ * 无法用于「按规则发放时光值」。V58 把奖励拆成结构化数字后，
  * 必须由服务端保证：类型合法、数值为正、per-yuan 必须带基准金额。
  */
 class CrudServicePointsRuleGuardTest {

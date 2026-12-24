@@ -1384,7 +1384,7 @@ function getSettlementNotes() {
     return remoteSettlementNotes.slice();
   }
   return [
-    '仅按订单实付金额分账，时光币兑换与抵扣部分不参与分账',
+    '仅按订单实付金额分账，时光值兑换与抵扣部分不参与分账',
     '收益入账后先为待结算，T+1 转为可结算，退款订单同步冲正',
     '分账比例以万分比维护，金额统一精确到分，尾差归平台'
   ];
@@ -1471,7 +1471,7 @@ function getIncomeRule() {
         id: 'scope',
         icon: '/assets/icons/lucide/badge-percent.svg',
         title: '分账口径',
-        description: '仅按订单实付金额分账，时光币兑换与抵扣部分不参与分账。',
+        description: '仅按订单实付金额分账，时光值兑换与抵扣部分不参与分账。',
         extra: '分账比例以万分比维护，尾差归平台'
       },
       {

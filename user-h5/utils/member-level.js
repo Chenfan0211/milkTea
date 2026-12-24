@@ -65,7 +65,7 @@ function parseBenefits(raw) {
   return [];
 }
 
-// 成长值只由下单实付金额累积：1 元 = 1 成长值。时光币与成长值同额发放，但两者相互独立。
+// 成长值只由下单实付金额累积：1 元 = 1 成长值。时光值与成长值同额发放，但两者相互独立。
 function resolveLevelIndex(totalSpend) {
   let index = 0;
   for (let i = 0; i < memberLevels.length; i += 1) {

@@ -242,13 +242,13 @@ assert.ok(
 );
 assert.ok(!/font-size:\s*\d/.test(productWxss), '适用商品页字号必须使用设计 token');
 
-// 时光币商城选店复用全页门店选择，不再使用弹出层
+// 时光值商城选店复用全页门店选择，不再使用弹出层
 const pointsMallJs = fs.readFileSync(path.join(root, 'pages/points-mall/points-mall.js'), 'utf8');
-assert.ok(!pointsMallJs.includes('showActionSheet'), '时光币商城不得使用 showActionSheet 弹出层');
-assert.ok(pointsMallJs.includes('/pages/coupon-stores/coupon-stores?from=points'), '时光币商城必须跳转全页门店选择页');
+assert.ok(!pointsMallJs.includes('showActionSheet'), '时光值商城不得使用 showActionSheet 弹出层');
+assert.ok(pointsMallJs.includes('/pages/coupon-stores/coupon-stores?from=points'), '时光值商城必须跳转全页门店选择页');
 assert.ok(
   pointsMallJs.includes('resolveStoreCatalog') && pointsMallJs.includes('onShow()'),
-  '时光币商城返回后必须在 onShow 刷新门店'
+  '时光值商城返回后必须在 onShow 刷新门店'
 );
 
 const pointsModePage = createPageInstance(storesDefinition);

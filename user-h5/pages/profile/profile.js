@@ -89,7 +89,7 @@ Page(
           value: initialProfile.balance,
           display: formatBalance(initialProfile.balance)
         },
-        { id: 'points', label: '时光币', value: initialProfile.points },
+        { id: 'points', label: '时光值', value: initialProfile.points },
         { id: 'gift', label: '礼品卡', value: 0 }
       ],
       progressPercent: 0,
@@ -109,7 +109,7 @@ Page(
       this.syncLevel();
       // 会员等级来自接口：拉取后重建等级卡（否则等级名与进度条为空）
       refreshMemberLevelsFromRemote().then(() => this.syncLevel());
-      // 订阅时光币广播：其它页签到 / 兑换 / 远端刷新后，本页卡片立即同步
+      // 订阅时光值广播：其它页签到 / 兑换 / 远端刷新后，本页卡片立即同步
       const app = getApp();
       if (app && typeof app.subscribePoints === 'function') {
         this.unsubscribePoints = app.subscribePoints(points => {
@@ -126,11 +126,11 @@ Page(
       if (typeof this.unsubscribePoints === 'function') this.unsubscribePoints();
     },
     /**
-     * 重算资产统计卡（时光币 / 储值余额 / 优惠券 / 礼品卡）。
+     * 重算资产统计卡（时光值 / 储值余额 / 优惠券 / 礼品卡）。
      *
      * 为什么抽成方法：onShow 先渲染本地缓存，远端 fetchMe 返回后还要再刷一次。
      * 原先这两处各写一份 stats 组装逻辑，远端回来时漏了刷新，
-     * 导致「我的」页时光币长期停留在旧值（与时光币商城不一致）。
+     * 导致「我的」页时光值长期停留在旧值（与时光值商城不一致）。
      *
      * 优惠券张数的口径：只认券包缓存（utils/coupons）里的可用券，
      * 与首页「优惠券N张」、券包「未使用」Tab 完全一致。
@@ -139,7 +139,7 @@ Page(
      * 表现为「进页面是 1，从储值余额页返回后变 0」（两条请求谁后返回谁赢）。
      * 张数改为从券包缓存派生后，两条链路读的是同一份数据，竞争自然消失。
      *
-     * 同时把最新时光币写回 globalData 会话镜像，保证其他页面读到同一份数据。
+     * 同时把最新时光值写回 globalData 会话镜像，保证其他页面读到同一份数据。
      */
     refreshAssetStats() {
       const userProfile = getUserProfile();
@@ -239,7 +239,7 @@ Page(
             // 空壳的 0 / []。若这里只挑 nickname/avatar 等字段传进去，
             // points / balance 会被整体清零 ——（礼品卡已由 applyGiftCards 独立管理，
             // 优惠券张数已由券包缓存派生，两者都不在此列）
-            // 表现为「从其它页返回我的页，时光币/余额变 0」。
+            // 表现为「从其它页返回我的页，时光值/余额变 0」。
             // 因此先取当前缓存，再只覆盖远端明确返回的字段。
             // 昵称/头像等资料字段：以远端为唯一数据源，不回落到本地旧值，
             // 否则个人资料页修改后回到我的页仍显示旧昵称/头像。
@@ -274,7 +274,7 @@ Page(
               authLabel: refreshedState.label,
               phoneMasked: refreshedState.phone ? maskPhone(refreshedState.phone) : ''
             });
-            // 关键：远端返回后必须重算资产卡（含时光币），
+            // 关键：远端返回后必须重算资产卡（含时光值），
             // 否则卡片停留在 onShow 那一刻的本地旧值 ——
             // 表现为「商城显示 25、我的页仍显示 13」。
             this.refreshAssetStats();
@@ -521,8 +521,8 @@ Page(
     },
     handleProfileAction(event) {
       const { id, label } = event.currentTarget.dataset;
-      if (id === 'mall') {
-        wx.navigateTo({ url: '/packageMall/pages/home/home' });
+      if (id === 'points-mall') {
+        wx.navigateTo({ url: '/pages/points-mall/points-mall' });
         return;
       }
       if (id === 'balance') {

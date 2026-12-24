@@ -2,12 +2,12 @@ const api = require('./api');
 const { getUserProfile, saveUserProfile } = require('./user-profile');
 
 /**
- * 时光币余额：以 profile.points 为持久源，globalData.points 为会话镜像。
+ * 时光值余额：以 profile.points 为持久源，globalData.points 为会话镜像。
  *
  * 历史 bug（「我的」页显示旧值）：
  *   1. getPoints() 无条件用 profile 覆盖 globalData —— 当 profile 落后于
  *      globalData（异步刷新间隙）时，会把更新的会话值回退成旧值；
- *   2. 各页写入时光币后没有统一通知，页面各自为政，出现「商城 25、我的 13」。
+ *   2. 各页写入时光值后没有统一通知，页面各自为政，出现「商城 25、我的 13」。
  *
  * 现引入「写入序号 seq」：每次写入同时记到 profile 与 globalData，
  * 读取时取 seq 更大的一方，避免用旧值覆盖新值。
@@ -55,7 +55,7 @@ function currentPointsSeq() {
 }
 
 /**
- * 读取时光币余额。
+ * 读取时光值余额。
  *
  * 优先取 profile.points（持久源）；仅在 profile 尚未初始化（非有限数）时
  * 才回落到 globalData 会话镜像。
@@ -71,7 +71,7 @@ function getPoints() {
 }
 
 /**
- * 写入时光币余额（本地持久源 + 会话镜像 + 递增序号）。
+ * 写入时光值余额（本地持久源 + 会话镜像 + 递增序号）。
  *
  * @param {number} value 新余额
  * @returns {number} 归一化后的余额
@@ -86,7 +86,7 @@ function setPoints(value) {
 }
 
 /**
- * 时光币变更广播：任何改变余额的入口（签到 / 兑换 / 下单发放 / 远端刷新）
+ * 时光值变更广播：任何改变余额的入口（签到 / 兑换 / 下单发放 / 远端刷新）
  * 都必须调用本方法，用它统一收敛「缓存 + 会话镜像 + 序号 + 事件通知」。
  *
  * 为什么需要：原先各页各写各的缓存，且都不通知他人，

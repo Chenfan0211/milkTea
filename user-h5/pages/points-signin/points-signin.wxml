@@ -13,7 +13,7 @@
 
       <view class="signin-points-pill">
         <image class="signin-points-pill__icon" src="/assets/icons/lucide/star-brand.svg" mode="aspectFit" />
-        <text>我的时光币 {{points}}</text>
+        <text>我的时光值 {{points}}</text>
       </view>
 
       <image class="signin-hero__calendar" src="/assets/images/3x/points-signin-calendar.jpg" mode="aspectFit" />

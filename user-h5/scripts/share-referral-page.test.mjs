@@ -57,7 +57,7 @@ assert.ok(!js.includes('invitedCount: 2'), '已邀请人数不得硬编码为 2'
 assert.ok(js.includes('invitedCount: 0'), '已邀请人数初始值必须为 0（等待接口回填）');
 assert.ok(wxml.includes('奖励规则') && wxml.includes('wx:for="{{rewards}}"'), '分享有礼页必须渲染奖励规则');
 assert.ok(wxml.includes('到账规则') && wxml.includes('{{earningNote}}'), '分享有礼页必须展示到账规则');
-assert.ok(js.includes('3 时光币') && js.includes('3 元无门槛券'), '首单奖励必须为 3 时光币 + 3 元无门槛券');
+assert.ok(js.includes('3 时光值') && js.includes('3 元无门槛券'), '首单奖励必须为 3 时光值 + 3 元无门槛券');
 assert.ok(
   js.includes('toPositiveNumber') && !js.includes('toNonNegativeNumber'),
   '奖励配置必须用「仅接受正数」的解析函数，避免 null/0 渲染成 0 元券'

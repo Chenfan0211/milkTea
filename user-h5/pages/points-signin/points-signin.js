@@ -9,7 +9,7 @@ const { requestContextualSubscribe } = require('../../utils/subscribe-message');
 
 function buildHint(rewards) {
   const first = rewards && rewards[0];
-  return first ? `连续签到${first.days}天获得“${first.amount}时光币”` : '';
+  return first ? `连续签到${first.days}天获得“${first.amount}时光值”` : '';
 }
 
 function buildRewards(rewardsSource, continuousDays, expanded) {
@@ -39,7 +39,7 @@ Page(
       weekdays: ['日', '一', '二', '三', '四', '五', '六'],
       calendarCells: [],
       successVisible: false,
-      awardText: '1时光币'
+      awardText: '1时光值'
     },
     onShow() {
       this.syncSignInState();
@@ -106,14 +106,14 @@ Page(
       }
       // 订阅授权必须在用户点击回调内同步发起；拒绝或不支持不能阻断签到。
       requestContextualSubscribe(['pointsChange']).then(() =>
-        loginGuard.requireLogin(() => this.doSignIn(), { reason: '登录后可每日签到领时光币' })
+        loginGuard.requireLogin(() => this.doSignIn(), { reason: '登录后可每日签到领时光值' })
       );
     },
     doSignIn() {
       // 说明：状态拉取失败（signinStateReady=false）时本地「未签到」不可信，
       // 这里不做拦截，直接提交给后端；由后端判重兜底，失败分支再反向修正 UI。
 
-      // 签到为服务端写操作：时光币以后端返回余额为准，并同步本地持久缓存
+      // 签到为服务端写操作：时光值以后端返回余额为准，并同步本地持久缓存
       const app = getApp();
       const previousPoints = getPoints();
       const catalog = resolveStoreCatalog();
@@ -134,7 +134,7 @@ Page(
           }
           app.globalData.continuousDays = calculateContinuousDays(app.globalData.signedDates, now);
           const awarded = Math.max(1, balance - previousPoints);
-          this.setData({ successVisible: true, awardText: awarded + '时光币' });
+          this.setData({ successVisible: true, awardText: awarded + '时光值' });
           this.syncSignInState();
         })
         .catch(error => {

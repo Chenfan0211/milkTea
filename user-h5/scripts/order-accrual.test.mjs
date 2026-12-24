@@ -64,7 +64,7 @@ function createPage() {
   return instance;
 }
 
-// 储值支付成功：实付金额同时累计成长值与发放时光币
+// 储值支付成功：实付金额同时累计成长值与发放时光值
 //
 // 金额口径（与 product-card / spec-sheet / 后端保持一致）：
 //   会员价 = 商品原价(originalPrice) × 等级折扣
@@ -131,7 +131,7 @@ assert.ok(
 // 本地余额必须来自服务端回读，而不是本地相减
 const after = getUserProfile();
 assert.equal(after.balance, 741, '本地余额必须以后端返回为准（74100 分 -> 741 元）');
-assert.equal(after.points, 25, '时光币以服务端口径回读');
+assert.equal(after.points, 25, '时光值以服务端口径回读');
 
 const salePage = createPage();
 salePage.data.items = [

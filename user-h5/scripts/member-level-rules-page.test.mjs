@@ -48,7 +48,7 @@ assert.ok(
 );
 assert.ok(wxml.includes('wx:for="{{item.benefits}}"'), '等级说明页必须渲染每档核心权益');
 assert.ok(wxml.includes('{{index === currentIndex'), '等级说明页必须标记当前等级');
-assert.ok(wxml.includes('成长值') && wxml.includes('时光币'), '等级说明页必须解释成长值与时光币口径');
+assert.ok(wxml.includes('成长值') && wxml.includes('时光值'), '等级说明页必须解释成长值与时光值口径');
 
 // 会员等级数据已迁移到数据库（server/src/main/resources/db/migration/V3__seed_base.sql）。
 // 这里从 seed 解析出与前端一致的等级结构，供断言使用。

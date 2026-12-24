@@ -13,7 +13,7 @@ const js = read('home.js');
 // 固定区与滚动区的 flex 链依赖这两个类，需一并校验。
 const sharedWxss = fs.readFileSync(path.join(root, 'packageMall', 'styles', 'mall.wxss'), 'utf8');
 
-assert.match(wxml, /五零时光/, '头图必须保留时光币同款水印');
+assert.match(wxml, /五零时光/, '头图必须保留时光值同款水印');
 assert.match(wxml, /把好物带回家/, '头图主标题必须保留');
 assert.match(wxml, /全场包邮/, '头图说明必须保留');
 assert.match(wxml, /该分类暂无商品/, '分类无商品时必须有明确空态');
@@ -39,7 +39,7 @@ assert.doesNotMatch(wxss, /#[0-9A-Fa-f]{3,8}\b/, 'home.wxss 不得新增颜色�
 // ----------------------------------------------------------------
 // 固定区只留头图和图文分类，商品独立滚动；订单在标题行，购物车悬浮
 // ----------------------------------------------------------------
-assert.match(wxml, /<navigation-bar\b[^>]*background="#E9F1D9"/, '导航栏底色必须与时光币商城相连');
+assert.match(wxml, /<navigation-bar\b[^>]*background="#E9F1D9"/, '导航栏底色必须与时光值商城相连');
 assert.match(wxml, /<navigation-bar\b[^>]*\/>/, '导航栏只保留标题，不得继续承载订单入口');
 assert.doesNotMatch(wxml, /slot="right"/, '订单不得继续占用导航栏右侧插槽');
 assert.match(
@@ -221,6 +221,6 @@ for (const line of wxss.split('\n')) {
   }
 }
 
-console.log('商城首页对齐时光币商城测试通过');
+console.log('商城首页对齐时光值商城测试通过');
 
 await import('./mall-product-card-gallery.test.mjs');

@@ -295,12 +295,13 @@ assert.equal(formatOrderAmount(21), '21', '整数金额不得带小数位');
 assert.equal(formatOrderAmount(9.9), '9.9', '小数金额必须保留一位小数');
 
 // ---- 业务数据已落库：测试改从 DB seed 解析（scripts/lib/seed-data.mjs） ----
-const { loadStores, loadMenu, loadMemberLevels, readAppConfig, readSeed } = await import('./lib/seed-data.mjs');
+const { loadStores, loadMenu, loadMemberLevels, readAppConfig, readLatestAppConfig, readSeed } =
+  await import('./lib/seed-data.mjs');
 const stores = loadStores();
 const menuTabs = loadMenu();
 const cities = readAppConfig('app_cities') || [];
-const homeShortcuts = readAppConfig('home_shortcuts') || [];
-const profileFunctions = readAppConfig('profile_functions') || [];
+const homeShortcuts = readLatestAppConfig('home_shortcuts') || [];
+const profileFunctions = readLatestAppConfig('profile_functions') || [];
 const signInRules = readAppConfig('signin_rules') || [];
 const signInRewards = readAppConfig('signin_rewards') || [];
 const pointsSignIn = readAppConfig('points_signin', readSeed('V16__seed_app_data.sql')) || {};
@@ -441,7 +442,7 @@ assert.ok(
   orderDetailWxml.includes("order.orderStatus === 'paid_pickup'") &&
     orderDetailWxml.includes('order.progressSteps') &&
     orderDetailWxml.includes('order.rewards'),
-  '待取餐详情必须包含进度、优惠券、成长值和时光币'
+  '待取餐详情必须包含进度、优惠券、成长值和时光值'
 );
 assert.ok(
   orderDetailWxml.includes("order.orderStatus === 'completed'") &&
@@ -752,11 +753,11 @@ const pointsMallWxml = fs.readFileSync(path.join(root, 'pages/points-mall/points
 const pointsMallWxss = fs.readFileSync(path.join(root, 'pages/points-mall/points-mall.wxss'), 'utf8');
 const pointsMallJs = fs.readFileSync(path.join(root, 'pages/points-mall/points-mall.js'), 'utf8');
 assert.ok(
-  pointsMallWxml.includes('时光币商城') &&
-    pointsMallWxml.includes('时光币明细') &&
-    pointsMallWxml.includes('时光币规则') &&
+  pointsMallWxml.includes('时光值商城') &&
+    pointsMallWxml.includes('时光值明细') &&
+    pointsMallWxml.includes('时光值规则') &&
     pointsMallWxml.includes('兑换记录'),
-  '时光币商城必须包含标题和三项时光币入口'
+  '时光值商城必须包含标题和三项时光值入口'
 );
 assert.ok(
   pointsMallWxml.includes('签到有礼') &&
@@ -813,7 +814,7 @@ assert.ok(
   pointsExchangeWxml.includes('兑换详情') &&
     pointsExchangeWxml.includes('1/1') &&
     pointsExchangeWxml.includes('quantity') &&
-    pointsExchangeWxml.includes('时光币不足'),
+    pointsExchangeWxml.includes('时光值不足'),
   '兑换详情必须包含商品图、数量步进器和积分不足按钮'
 );
 assert.ok(pointsExchangeWxml.includes('wx:if="{{item.limitText}}"'), '兑换详情限制提示必须允许为空且按条件渲染');
@@ -836,10 +837,10 @@ const pointsDetailWxml = fs.readFileSync(path.join(root, 'pages/points-detail/po
 const pointsDetailWxss = fs.readFileSync(path.join(root, 'pages/points-detail/points-detail.wxss'), 'utf8');
 const pointsDetailJs = fs.readFileSync(path.join(root, 'pages/points-detail/points-detail.js'), 'utf8');
 assert.ok(
-  pointsDetailWxml.includes('时光币明细') &&
+  pointsDetailWxml.includes('时光值明细') &&
     pointsDetailWxml.includes('pointsRecords') &&
     pointsDetailWxml.includes('empty-state'),
-  '时光币明细必须包含记录列表与空状态'
+  '时光值明细必须包含记录列表与空状态'
 );
 assert.ok(pointsDetailJs.includes('pointsRecords'), '积分明细页必须读取积分记录 Mock');
 assert.ok(
@@ -860,7 +861,7 @@ assert.ok(
   '兑换记录必须支持状态筛选'
 );
 
-// 时光币余额由后端 app_user.points 提供，本地无初始值可断言
+// 时光值余额由后端 app_user.points 提供，本地无初始值可断言
 assert.equal(pointsProducts.length, 5, '积分商品表必须包含 V6 的 2 条 + V16 补齐的 3 条');
 assert.ok(
   pointsProducts.every(item => item.id && item.name && item.image && item.points > 0 && item.stock > 0),
@@ -875,10 +876,10 @@ assert.ok(
   !pointsProducts.some(item => item.id === 'points-coupon-3' && item.points <= 0),
   'V6 的兑换券商品必须保留有效积分'
 );
-// 时光币流水与兑换记录均为「按用户动态生成」，本地不再有演示数据；
+// 时光值流水与兑换记录均为「按用户动态生成」，本地不再有演示数据；
 // 页面改为接口驱动，这里校验页面确实走接口而非本地假数据。
 const pointsDetailSource = fs.readFileSync(path.join(root, 'pages/points-detail/points-detail.js'), 'utf8');
-assert.ok(pointsDetailSource.includes('fetchPointsRecords'), '时光币明细页必须从后端拉取流水');
+assert.ok(pointsDetailSource.includes('fetchPointsRecords'), '时光值明细页必须从后端拉取流水');
 const exchangeRecordsSource = fs.readFileSync(path.join(root, 'pages/exchange-records/exchange-records.js'), 'utf8');
 assert.ok(exchangeRecordsSource.includes('fetchExchangeOrders'), '兑换记录页必须从后端拉取记录');
 assert.deepEqual(
@@ -894,10 +895,10 @@ assert.ok(
   homeWxmlForPoints.includes('bindtap="handleShortcut"') && homeWxmlForPoints.includes('data-id="{{item.id}}"'),
   '首页快捷入口必须携带功能 ID'
 );
-assert.ok(homeJsForPoints.includes('/pages/points-mall/points-mall'), '首页积分商城入口必须跳转积分商城');
+assert.ok(homeJsForPoints.includes('/packageMall/pages/home/home'), '首页商城入口必须跳转线上商城');
 assert.ok(
-  profileJsForPoints.includes("id === 'points'") && profileJsForPoints.includes('/pages/points-mall/points-mall'),
-  '个人中心积分入口必须跳转积分商城'
+  profileJsForPoints.includes("id === 'points-mall'") && profileJsForPoints.includes('/pages/points-mall/points-mall'),
+  '个人中心时光值商城入口必须跳转时光值商城'
 );
 
 assert.ok(appJson.pages.includes('pages/points-signin/points-signin'), 'app.json 必须注册积分签到页');
@@ -906,8 +907,8 @@ const signInWxml = fs.readFileSync(path.join(root, 'pages/points-signin/points-s
 const signInWxss = fs.readFileSync(path.join(root, 'pages/points-signin/points-signin.wxss'), 'utf8');
 const signInJs = fs.readFileSync(path.join(root, 'pages/points-signin/points-signin.js'), 'utf8');
 assert.ok(
-  signInWxml.includes('签到得好礼') && signInWxml.includes('活动规则') && signInWxml.includes('我的时光币'),
-  '签到页必须包含标题、活动规则和时光币余额'
+  signInWxml.includes('签到得好礼') && signInWxml.includes('活动规则') && signInWxml.includes('我的时光值'),
+  '签到页必须包含标题、活动规则和时光值余额'
 );
 assert.ok(
   signInWxml.includes('points-signin-calendar.jpg') &&
@@ -929,7 +930,7 @@ assert.ok(
 );
 assert.ok(signInWxml.includes('signin-reward__coin-inner'), '签到奖励金币必须包含内外双层圆形结构');
 assert.ok(/signin-modal__star[^>]+star-brand\.svg/.test(signInWxml), '签到成功弹窗必须使用品牌描边星标');
-assert.ok(/signin-points-pill__icon[^>]+star-brand\.svg/.test(signInWxml), '我的时光币胶囊必须使用品牌描边星标');
+assert.ok(/signin-points-pill__icon[^>]+star-brand\.svg/.test(signInWxml), '我的时光值胶囊必须使用品牌描边星标');
 assert.ok(signInWxml.includes('signin-calendar-cell__date-band'), '月历日期格必须使用独立日期栏');
 assert.ok(
   signInJs.includes('buildMonthCells') &&
@@ -1016,7 +1017,7 @@ assert.ok(
 const initialState = { points: 0, signedDates: [], continuousDays: 0, pointsRecords: [] };
 const firstSignIn = signInOnce(initialState, '2026-09-17', '2026-09-17 00:36:15');
 assert.equal(firstSignIn.awarded, true, '首次签到必须成功');
-assert.equal(firstSignIn.state.points, 1, '首次签到必须增加1时光币');
+assert.equal(firstSignIn.state.points, 1, '首次签到必须增加1时光值');
 assert.equal(firstSignIn.state.continuousDays, 1, '首次签到连续天数必须为1');
 assert.deepEqual(firstSignIn.state.signedDates, ['2026-09-17'], '首次签到必须记录日期');
 assert.equal(firstSignIn.state.pointsRecords.length, 1, '首次签到必须新增一条积分明细');
@@ -1038,10 +1039,10 @@ for (let day = 1; day <= 7; day += 1) {
   const key = '2026-11-' + String(day).padStart(2, '0');
   streakState = signInOnce(streakState, key, key + ' 09:00').state;
 }
-assert.equal(streakState.points, 27, '连续签到第7天必须获得每日1+额外20共21时光币');
+assert.equal(streakState.points, 27, '连续签到第7天必须获得每日1+额外20共21时光值');
 assert.equal(streakState.continuousDays, 7, '连续签到天数必须累计到7');
 const day8 = signInOnce(streakState, '2026-11-08', '2026-11-08 09:00').state;
-assert.equal(day8.points, 28, '第8天只获得每日1时光币');
+assert.equal(day8.points, 28, '第8天只获得每日1时光值');
 assert.equal(septemberCells.find(cell => cell.key === '2026-09-17').signed, true, '月历必须标记已签到日期');
 
 const emptyStateWxss = fs.readFileSync(path.join(root, 'components/empty-state/empty-state.wxss'), 'utf8');
@@ -1100,12 +1101,12 @@ assert.ok(confirmWxml.includes('优惠券') && confirmWxml.includes('couponText'
 assert.ok(confirmWxml.includes('共优惠') && confirmWxml.includes('合计'), '确认订单页必须包含优惠与合计汇总');
 assert.ok(
   confirmWxml.includes('当前订单可获得') &&
-    confirmWxml.includes('时光币') &&
+    confirmWxml.includes('时光值') &&
     confirmWxml.includes('pointCount') &&
     !confirmWxml.includes('集点'),
-  '确认订单页必须包含时光币提示且不得再使用集点术语'
+  '确认订单页必须包含时光值提示且不得再使用集点术语'
 );
-assert.ok(/Math\.floor\(summary\.amount\)/.test(confirmJs), '时光币必须按每消费 1 元 1 时光币计算（向下取整）');
+assert.ok(/Math\.floor\(summary\.amount\)/.test(confirmJs), '时光值必须按每消费 1 元 1 时光值计算（向下取整）');
 assert.ok(
   confirmWxml.includes('map-pinned.svg') &&
     /\.store-card__decor\s*\{[\s\S]*?position:\s*absolute[\s\S]*?opacity:\s*0\.1/.test(confirmWxss),
@@ -1347,10 +1348,10 @@ assert.deepEqual(
   [
     { id: 'coupon', label: '会员领券', icon: '/assets/icons/lucide/ticket-percent.svg' },
     { id: 'stored-value', label: '储值有礼', icon: '/assets/icons/lucide/gift.svg' },
-    { id: 'points-mall', label: '时光币商城', icon: '/assets/icons/lucide/badge-japanese-yen.svg' },
+    { id: 'mall', label: '线上商城', icon: '/assets/icons/lucide/shopping-bag.svg' },
     { id: 'service', label: '客服入口', icon: '/assets/icons/lucide/headset.svg' }
   ],
-  '首页快捷入口必须为会员领券、储值有礼、时光币商城和客服入口'
+  '首页快捷入口必须为会员领券、储值有礼、线上商城和客服入口'
 );
 // 分类层级已拍平为单层（V38）：菜单结构 = 1 个 tab -> 1 个 group -> 分类列表。
 const menuTab = menuTabs[0];

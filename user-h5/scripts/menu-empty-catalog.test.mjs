@@ -477,7 +477,7 @@ assert.ok(getMenuCatalog().length > 0, '刷新失败必须保留旧镜像，不�
 // 历史 bug：profile.js 的 fetchMe 回调用 saveUserProfile({nickname,avatar,phone,region})
 // 重建缓存，而 saveUserProfile 内部是 Object.assign({}, EMPTY_PROFILE, source) ——
 // 未传字段回落空壳的 0。导致每次从其它页返回「我的」页，
-// 时光币/储值余额/优惠券/礼品卡全部清零（从礼品卡页返回最容易复现）。
+// 时光值/储值余额/优惠券/礼品卡全部清零（从礼品卡页返回最容易复现）。
 {
   const profileJs = fs.readFileSync(path.join(root, 'pages/profile/profile.js'), 'utf8');
   // 回写必须基于当前缓存合并：Object.assign({}, userProfile, {...})。

@@ -57,7 +57,6 @@ function createPage() {
 const legacyFunctions = [
   { id: 'share', label: '分享有礼', icon: '/assets/icons/lucide/share-2.svg' },
   { id: 'coupon-wallet', label: '我的券包', icon: '/assets/icons/lucide/ticket.svg' },
-  { id: 'points', label: '时光币兑换', icon: '/assets/icons/lucide/badge-japanese-yen.svg' },
   { id: 'benefits', label: '会员权益', icon: '/assets/icons/lucide/member.svg' }
 ];
 
@@ -69,23 +68,27 @@ async function mount(config) {
   return page;
 }
 
-// 接口缺少 mall 时，前端也不得再强制补出线上商城入口。
+// 接口缺少 points-mall 时，前端也不得再强制补出时光值商城入口。
 {
   const page = await mount({ functions: legacyFunctions, banners: [] });
-  const mall = page.data.profileFunctions.filter(item => item.id === 'mall');
-  assert.equal(mall.length, 0, '旧配置缺少 mall 时也不得补出线上商城入口');
+  const mall = page.data.profileFunctions.filter(item => item.id === 'points-mall');
+  assert.equal(mall.length, 0, '旧配置缺少 points-mall 时也不得补出时光值商城入口');
 }
 
-// 后端重新配置 mall 时，前端必须按配置恢复，不再自行强制注入。
+// 后端重新配置 points-mall 时，前端必须按配置恢复，不再自行强制注入。
 {
   const page = await mount({
-    functions: legacyFunctions.concat({ id: 'mall', label: '线上商城', icon: '/assets/icons/lucide/shopping-bag.svg' }),
+    functions: legacyFunctions.concat({
+      id: 'points-mall',
+      label: '时光值商城',
+      icon: '/assets/icons/lucide/badge-japanese-yen.svg'
+    }),
     banners: []
   });
   assert.equal(
-    page.data.profileFunctions.filter(item => item.id === 'mall').length,
+    page.data.profileFunctions.filter(item => item.id === 'points-mall').length,
     1,
-    '后端重新配置 mall 时前端必须按配置显示唯一入口'
+    '后端重新配置 points-mall 时前端必须按配置显示唯一入口'
   );
 }
 
@@ -93,9 +96,9 @@ async function mount(config) {
 {
   const page = createPage();
   assert.equal(
-    page.data.profileFunctions.filter(item => item.id === 'mall').length,
+    page.data.profileFunctions.filter(item => item.id === 'points-mall').length,
     0,
-    '「我的」页初始数据不得包含线上商城入口'
+    '「我的」页初始数据不得包含时光值商城入口'
   );
 }
 
@@ -118,8 +121,8 @@ async function mount(config) {
 // 隐藏入口不影响历史页面和直接路由能力。
 {
   const page = await mount({ functions: legacyFunctions, banners: [] });
-  page.handleProfileAction({ currentTarget: { dataset: { id: 'mall', label: '线上商城' } } });
-  assert.equal(navigation.at(-1), '/packageMall/pages/home/home', '商城入口必须跳转 packageMall 首页');
+  page.handleProfileAction({ currentTarget: { dataset: { id: 'points-mall', label: '时光值商城' } } });
+  assert.equal(navigation.at(-1), '/pages/points-mall/points-mall', '时光值商城入口必须跳转 points-mall 首页');
 }
 
-console.log('「我的」页线上商城入口隐藏与历史路由测试通过');
+console.log('「我的」页时光值商城入口隐藏与历史路由测试通过');

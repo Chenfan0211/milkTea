@@ -52,7 +52,7 @@ Page(
       return {
         id: String(record.id == null ? record.exchangeNo || '' : record.id),
         exchangeNo: record.exchangeNo || '',
-        name: record.productName || record.name || '时光币兑换',
+        name: record.productName || record.name || '时光值兑换',
         // productImage 由后端 points_product.image 下发，可能是 /api/... 相对路径
         image: resolveAssetUrl(record.productImage || '', 'thumb'),
         quantity: Number(record.quantity) || 1,

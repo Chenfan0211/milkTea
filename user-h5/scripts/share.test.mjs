@@ -32,13 +32,13 @@ assert.deepEqual(
   '公开首页好友分享必须进入首页'
 );
 
-assert.equal(getShareTitle('pages/points-mall/points-mall'), '五零时光时光币商城', '时光币商城分享标题必须正确');
+assert.equal(getShareTitle('pages/points-mall/points-mall'), '五零时光时光值商城', '时光值商城分享标题必须正确');
 assert.equal(
   getShareTitle('pages/points-exchange/points-exchange'),
-  '五零时光时光币兑换',
-  '时光币兑换分享标题必须正确'
+  '五零时光时光值兑换',
+  '时光值兑换分享标题必须正确'
 );
-assert.equal(getShareTitle('pages/points-detail/points-detail'), '五零时光时光币明细', '时光币明细分享标题必须正确');
+assert.equal(getShareTitle('pages/points-detail/points-detail'), '五零时光时光值明细', '时光值明细分享标题必须正确');
 const exchangeShare = buildShareAppMessage('pages/points-exchange/points-exchange', {
   id: 'points-pet-food',
   from: 'test'
@@ -46,7 +46,7 @@ const exchangeShare = buildShareAppMessage('pages/points-exchange/points-exchang
 assert.equal(
   exchangeShare.path,
   '/pages/points-exchange/points-exchange?id=points-pet-food',
-  '时光币兑换页必须保留 id 并过滤其他参数'
+  '时光值兑换页必须保留 id 并过滤其他参数'
 );
 
 const privateShare = buildShareAppMessage('pages/stored-value/stored-value', {});

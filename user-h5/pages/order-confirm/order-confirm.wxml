@@ -101,7 +101,7 @@
 
         <view class="point-card">
           <text class="point-card__tag">积</text>
-          <text class="point-card__text">当前订单可获得{{pointCount}}时光币</text>
+          <text class="point-card__text">当前订单可获得{{pointCount}}时光值</text>
         </view>
 
         <view class="form-card">

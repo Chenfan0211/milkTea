@@ -49,7 +49,7 @@ Page(
     },
     onLoad() {
       this.syncStore();
-      // 订阅时光币广播：签到 / 兑换 / 远端刷新后，商城余额立即跟随更新
+      // 订阅时光值广播：签到 / 兑换 / 远端刷新后，商城余额立即跟随更新
       const app = getApp();
       if (app && typeof app.subscribePoints === 'function') {
         this.unsubscribePoints = app.subscribePoints(points => {

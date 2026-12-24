@@ -11,7 +11,7 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
  *
  * 缺口：券/资料/经营角色/收藏等缓存的 key 不带用户维度，
  * 而 clearSession() 原先只清 token 与 auth:user ——
- * 同一台设备换账号后，新用户会先看到上一个用户的券张数、时光币/余额、经营角色等。
+ * 同一台设备换账号后，新用户会先看到上一个用户的券张数、时光值/余额、经营角色等。
  *
  * 修复口径：
  *   ① 登出（clearSession）清空全部用户级缓存；

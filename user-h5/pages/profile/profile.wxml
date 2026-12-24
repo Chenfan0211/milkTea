@@ -57,7 +57,7 @@
         aria-label="立即登录"
       >
         <text class="login-invite__title">登录享会员权益</text>
-        <text class="login-invite__desc">下单、领券、查订单，还可查看余额与时光币</text>
+        <text class="login-invite__desc">下单、领券、查订单，还可查看余额与时光值</text>
         <view class="login-invite__action">立即登录</view>
       </view>
 

@@ -2,7 +2,7 @@ const { withShare } = require('../../utils/share');
 const auth = require('../../utils/auth');
 const api = require('../../utils/api');
 
-const DEFAULT_REFERRAL_REWARD_TEXT = '3 时光币 + 1 张 3 元无门槛券';
+const DEFAULT_REFERRAL_REWARD_TEXT = '3 时光值 + 1 张 3 元无门槛券';
 
 const DEFAULT_REFERRAL_CONFIG = {
   firstOrderPoints: 3,
@@ -18,7 +18,7 @@ const DEFAULT_REFERRAL_CONFIG = {
  *
  * 为什么是 > 0 而不是 >= 0：后台配置可能把字段写成 null / 0 / undefined，
  * Number(null) === 0 且 0 >= 0 成立，会被当成合法值渲染出
- * 「双方各得 0 时光币 + 1 张 0 元无门槛券」这种误导文案。
+ * 「双方各得 0 时光值 + 1 张 0 元无门槛券」这种误导文案。
  * 奖励为 0 没有业务意义，缺失/非法时回退到与产品口径一致的默认值（3）。
  */
 function toPositiveNumber(value, fallback) {
@@ -37,7 +37,7 @@ function buildReferralView(input) {
   const firstOrderRewardText =
     points === 3 && couponAmount === 3
       ? DEFAULT_REFERRAL_REWARD_TEXT
-      : `${points} 时光币 + 1 张 ${couponAmount} 元无门槛券`;
+      : `${points} 时光值 + 1 张 ${couponAmount} 元无门槛券`;
   const recommenderRebateText = recommenderRebateRate === 5 ? '5%' : `${recommenderRebateRate}%`;
 
   return {
@@ -112,7 +112,7 @@ Page(
       // 动态取当前用户 ID 作为邀请人标识。
       // 用函数而非固定值：登录态可能在页面存活期间才就绪，
       // 固定值会分享出空邀请人，导致推荐关系丢失。
-      title: '五零时光分享有礼｜邀好友得时光币',
+      title: '五零时光分享有礼｜邀好友得时光值',
       get inviteReferrer() {
         const cached = auth.getCachedUser() || {};
         return cached.userId || '';

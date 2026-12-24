@@ -30,6 +30,24 @@ export function readAppConfig(key, sql) {
   return extractJson(source, afterName + 1);
 }
 
+/**
+ * 读取某个 config_key 的「最终运行时值」：以 V10 初始 seed 为基准，
+ * 若后续 migration（V122）用 UPDATE 覆盖了该 key，则返回覆盖后的新值。
+ * 用于校验「初始 + 增量迁移」后的最终配置（如入口互换、文案更名）。
+ */
+export function readLatestAppConfig(key, overrideSql) {
+  const override = overrideSql || readSeed('V122__rename_points_to_time_value_and_swap_mall_entries.sql');
+  // UPDATE 语句形如：UPDATE app_config SET value = '<json>' WHERE config_key = 'key'
+  const marker = "config_key = '" + key + "'";
+  const idx = override.indexOf(marker);
+  if (idx < 0) return readAppConfig(key);
+  // value 在 WHERE 之前（同一条 UPDATE 的 SET 子句），往回找最近的 "value = '"
+  const beforeWhere = override.slice(0, idx);
+  const valueStart = beforeWhere.lastIndexOf("value = '");
+  if (valueStart < 0) return readAppConfig(key);
+  return extractJson(override, valueStart + "value = '".length);
+}
+
 /** 从给定位置起解析一个 JSON 数组 / 对象字面量（按括号配对，忽略字符串内的括号）。 */
 function extractJson(source, from) {
   const rest = source.slice(from);

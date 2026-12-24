@@ -83,7 +83,7 @@ Page(
         return;
       }
       if (this.data.insufficient) {
-        wx.showToast({ title: '时光币不足', icon: 'none' });
+        wx.showToast({ title: '时光值不足', icon: 'none' });
         return;
       }
       const item = this.data.item;
@@ -91,7 +91,7 @@ Page(
       const cost = roundMoney(item.points * quantity);
       wx.showModal({
         title: '确认兑换',
-        content: `将消耗 ${cost} 时光币兑换「${item.name}」x${quantity}`,
+        content: `将消耗 ${cost} 时光值兑换「${item.name}」x${quantity}`,
         confirmText: '确认兑换',
         cancelText: '再想想',
         success: res => {
@@ -113,7 +113,7 @@ Page(
         wx.showToast({ title: `该商品每人限购 ${limit} 件`, icon: 'none' });
         return Promise.resolve();
       }
-      // 兑换为服务端写操作：扣减时光币、生成兑换单均以后端为准
+      // 兑换为服务端写操作：扣减时光值、生成兑换单均以后端为准
       return api
         .exchangePointsProduct(item.id, quantity)
         .then(() => {
