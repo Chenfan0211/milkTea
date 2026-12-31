@@ -777,7 +777,7 @@ public class LedgerService {
             promotionOrder = count != null && count > 0;
             if (fundRecovery != null) {
                 var refund = paymentJdbcTemplate.queryForList("select r.id, r.amount, r.complete_time, coalesce(o.promotion_settlement_refund_max_id,0) as included_id,o.funding_settlement_paid, "
-                        + "case when exists(select 1 from fund_settlement_included_refund i where i.order_id=o.id and i.refund_no=r.refund_no and i.amount=r.amount) then 1 else 0 end as included_exact, "
+                        + "case when exists(select 1 from fund_settlement_included_refund i where i.order_id=o.id and cast(i.refund_no as binary(256))=cast(r.refund_no as binary(256)) and i.amount=r.amount) then 1 else 0 end as included_exact, "
                         + "case when (o.funding_settlement_paid is not null or r.complete_time>=s.create_time) and r.complete_time>=case when ? then c.effective_time else c.order_refund_effective_time end then 1 else 0 end as managed "
                         + "from refund r join orders o on o.id=r.order_id join split_snapshot s on s.order_id=o.id and s.deleted=0 join funding_hardening_cutover c on c.id=1 "
                         + "where r.refund_no=? and r.order_id=? and r.status='SUCCESS' and r.deleted=0",storedValueOrder,refundNo,orderId);
@@ -960,10 +960,10 @@ public class LedgerService {
     private void requirePriorPromotionRefundsPosted(Long orderId, String orderNo, String refundNo) {
         Map<String, Long> pending = new HashMap<>();
         paymentJdbcTemplate.query("select r.refund_no,r.amount from refund r join orders o on o.id=r.order_id "
-                        + "left join promotion_refund_posting p on p.refund_no=r.refund_no where r.order_id=? "
+                        + "left join promotion_refund_posting p on cast(p.refund_no as binary(256))=cast(r.refund_no as binary(256)) where r.order_id=? "
                         + "and r.status='SUCCESS' and r.deleted=0 and p.refund_no is null "
                         + "and ((o.funding_settlement_paid is not null and not exists(select 1 from fund_settlement_included_refund i "
-                        + "where i.order_id=o.id and i.refund_no=r.refund_no)) or (o.funding_settlement_paid is null "
+                        + "where i.order_id=o.id and cast(i.refund_no as binary(256))=cast(r.refund_no as binary(256)))) or (o.funding_settlement_paid is null "
                         + "and r.id>coalesce(o.promotion_settlement_refund_max_id,0)))",
                 rs -> { pending.put(rs.getString(1),rs.getLong(2)); },orderId);
         if (!pending.containsKey(refundNo)) return; // 已冲正的重投递仍由原唯一键保证幂等。

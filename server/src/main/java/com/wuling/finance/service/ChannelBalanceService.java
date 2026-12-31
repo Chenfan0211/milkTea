@@ -124,9 +124,9 @@ public class ChannelBalanceService {
         Long pending = promotionJdbc.queryForObject(
                 "select count(*) from refund r join orders o on o.id=r.order_id "
                         + "join split_snapshot s on s.order_id=o.id and s.deleted=0 "
-                        + "left join promotion_refund_posting p on p.refund_no=r.refund_no "
+                        + "left join promotion_refund_posting p on CAST(p.refund_no AS BINARY(256))=CAST(r.refund_no AS BINARY(256)) "
                         + "where r.deleted=0 and s.promotion_rule_version is not null "
-                        + "and ((o.funding_settlement_paid is not null and not exists(select 1 from fund_settlement_included_refund f where f.refund_no=r.refund_no and f.order_id=o.id)) "
+                        + "and ((o.funding_settlement_paid is not null and not exists(select 1 from fund_settlement_included_refund f where CAST(f.refund_no AS BINARY(256))=CAST(r.refund_no AS BINARY(256)) and f.order_id=o.id)) "
                         + "or (o.funding_settlement_paid is null and r.id>coalesce(o.promotion_settlement_refund_max_id,0))) "
                         + "and (r.status='REFUNDING' or (r.status='SUCCESS' and p.refund_no is null)) "
                         + "and (s.promotion_owner_subject_id=? or exists(select 1 from settlement_record sr where sr.order_id=o.id and sr.subject_id=? and sr.deleted=0) "
@@ -142,9 +142,9 @@ public class ChannelBalanceService {
         Long pending = promotionJdbc.queryForObject("select count(*) from refund r join orders o on o.id=r.order_id "
                 + "join split_snapshot s on s.order_id=r.order_id and s.deleted=0 "
                 + "join settlement_record sr on sr.order_id=r.order_id and sr.subject_id=? and sr.deleted=0 "
-                + "left join fund_order_refund_target f on f.refund_no=r.refund_no "
+                + "left join fund_order_refund_target f on CAST(f.refund_no AS BINARY(256))=CAST(r.refund_no AS BINARY(256)) "
                 + "where r.deleted=0 and s.promotion_rule_version is null and (r.status='REFUNDING' or "
-                + "(r.status='SUCCESS' and f.refund_no is null and ((o.funding_settlement_paid is not null and not exists(select 1 from fund_settlement_included_refund i where i.refund_no=r.refund_no and i.order_id=o.id)) "
+                + "(r.status='SUCCESS' and f.refund_no is null and ((o.funding_settlement_paid is not null and not exists(select 1 from fund_settlement_included_refund i where CAST(i.refund_no AS BINARY(256))=CAST(r.refund_no AS BINARY(256)) and i.order_id=o.id)) "
                 + "or (o.funding_settlement_paid is null and r.complete_time>=s.create_time "
                 + "and r.complete_time>= (select case when sr.fund_channel='STORED_VALUE' then effective_time "
                 + "else order_refund_effective_time end from funding_hardening_cutover where id=1)))))", Long.class, subjectId);
@@ -184,9 +184,9 @@ public class ChannelBalanceService {
 
     private boolean hasRefundHistoryConflict(Long subjectId) {
         if (promotionJdbc==null) return false;
-        Long count=promotionJdbc.queryForObject("select count(*) from refund_dispatch_history h left join split_snapshot s on s.order_no=h.order_no and s.deleted=0 "
+        Long count=promotionJdbc.queryForObject("select count(*) from refund_dispatch_history h left join split_snapshot s on CAST(s.order_no AS BINARY(256))=CAST(h.order_no AS BINARY(256)) and s.deleted=0 "
                 + "where h.review_status='CONFLICT' and (s.promotion_owner_subject_id=? "
-                + "or exists(select 1 from settlement_record r where r.order_no=h.order_no and r.subject_id=? and r.deleted=0) "
+                + "or exists(select 1 from settlement_record r where CAST(r.order_no AS BINARY(256))=CAST(h.order_no AS BINARY(256)) and r.subject_id=? and r.deleted=0) "
                 + "or exists(select 1 from promotion_dividend_batch b join promotion_dividend_detail d on d.batch_id=b.id where b.stat_date=s.promotion_completed_date and d.subject_id=?))",
                 Long.class,subjectId,subjectId,subjectId);
         return count!=null && count>0;

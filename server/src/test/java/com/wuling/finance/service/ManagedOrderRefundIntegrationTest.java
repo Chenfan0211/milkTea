@@ -30,7 +30,8 @@ class ManagedOrderRefundIntegrationTest {
         }
         jdbc.execute("create table orders(id bigint primary key,promotion_settlement_refund_max_id bigint,order_no varchar(64),status varchar(16),refund_status varchar(16),paid_amount bigint,deleted int,promotion_settlement_paid bigint,funding_settlement_paid bigint)");
         jdbc.execute("create table fund_settlement_included_refund(refund_no varchar(64) primary key,order_id bigint,amount bigint)");
-        jdbc.execute("create table refund(id bigint primary key,order_id bigint,refund_no varchar(64),amount bigint,complete_time datetime,status varchar(16),deleted int)");
+        // 历史退款表使用大小写不敏感的字符串规则；新凭证表使用不同的比较规则。
+        jdbc.execute("create table refund(id bigint primary key,order_id bigint,refund_no varchar_ignorecase(64),amount bigint,complete_time datetime,status varchar(16),deleted int)");
         jdbc.execute("create table split_snapshot(order_id bigint primary key,promotion_rule_version bigint,create_time datetime,deleted int)");
         jdbc.execute("create table biz_subject(id bigint primary key,subject_type varchar(16),deleted int)");
         jdbc.execute("create table refund_dispatch_history(order_no varchar(64),review_status varchar(16))");
@@ -76,6 +77,8 @@ class ManagedOrderRefundIntegrationTest {
         // 同一原退款行曾经失败后换号，不能被历史最大 ID 错误视为收货前已退款。
         jdbc.update("update orders set funding_settlement_paid=1000000,promotion_settlement_refund_max_id=100 where id=1");
         jdbc.update("insert into fund_settlement_included_refund values('RF-OLD-RETRY',1,2)");
+        // 仅大小写不同的历史凭证不等于当前真实退款号，不能压掉本次资金冲正。
+        jdbc.update("insert into fund_settlement_included_refund values('rf-new-retry',1,2)");
         jdbc.update("insert into refund values(4,1,'RF-NEW-RETRY',2,'2030-01-04','SUCCESS',0)");
         ledger.reverseForOrder("ORDER1","RF-NEW-RETRY",10000);
         assertEquals(999995L,record.getAmount());
@@ -88,6 +91,7 @@ class ManagedOrderRefundIntegrationTest {
         jdbc.update("insert into split_snapshot values(3,1,'2026-01-01',0)");
         jdbc.update("insert into refund values(5,3,'RF-RETRIED',10,'2030-02-01 01:02:03','SUCCESS',0)");
         jdbc.update("insert into refund values(6,3,'RF-EARLY-SUCCESS',10,'2030-02-01 01:02:03','SUCCESS',0)");
+        jdbc.update("insert into promotion_refund_posting values('rf-early-success',3,0,0)");
         String routingKey=com.wuling.common.mq.MqConstants.FINANCE_REVERSE_ROUTING_KEY;
         jdbc.update("insert into event_outbox values(1,'ORDER','ORDER3','ORDER_REFUNDED',?,?)",routingKey,
                 "{\"orderId\":3,\"orderNo\":\"ORDER3\",\"refundNo\":\"RF-EARLY-SUCCESS\",\"refundAmount\":10}");

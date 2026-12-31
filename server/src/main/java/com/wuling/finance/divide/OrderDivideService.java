@@ -541,11 +541,11 @@ public class OrderDivideService {
                 Long pendingRefund=paymentChannelJdbcTemplate.queryForObject("select count(*) from refund r join orders o on o.id=r.order_id "
                         + "where r.order_id=? and r.deleted=0 and (r.status='REFUNDING' or (r.status='SUCCESS' and exists(select 1 from split_snapshot s "
                         + "join funding_hardening_cutover c on c.id=1 where s.order_id=r.order_id and s.deleted=0 "
-                        + "and ((o.funding_settlement_paid is not null and not exists(select 1 from fund_settlement_included_refund i where i.order_id=o.id and i.refund_no=r.refund_no)) "
+                        + "and ((o.funding_settlement_paid is not null and not exists(select 1 from fund_settlement_included_refund i where i.order_id=o.id and CAST(i.refund_no AS BINARY(256))=CAST(r.refund_no AS BINARY(256)))) "
                         + "or (o.funding_settlement_paid is null and r.complete_time>=s.create_time and ((s.promotion_rule_version is not null and r.id>coalesce(o.promotion_settlement_refund_max_id,0)) "
                         + "or (s.promotion_rule_version is null and r.complete_time>=c.order_refund_effective_time)))) "
-                        + "and ((s.promotion_rule_version is not null and not exists(select 1 from promotion_refund_posting p where p.refund_no=r.refund_no)) "
-                        + "or (s.promotion_rule_version is null and not exists(select 1 from fund_order_refund_target t where t.refund_no=r.refund_no))))))",Long.class,orderId);
+                        + "and ((s.promotion_rule_version is not null and not exists(select 1 from promotion_refund_posting p where CAST(p.refund_no AS BINARY(256))=CAST(r.refund_no AS BINARY(256)))) "
+                        + "or (s.promotion_rule_version is null and not exists(select 1 from fund_order_refund_target t where CAST(t.refund_no AS BINARY(256))=CAST(r.refund_no AS BINARY(256))))))))",Long.class,orderId);
                 if (pendingRefund==null || pendingRefund>0L) return false;
                 Long conflict=paymentChannelJdbcTemplate.queryForObject("select count(*) from refund_dispatch_history where order_no=? and review_status='CONFLICT'",Long.class,resolveOrderNo(items.get(0).record()));
                 if (conflict==null || conflict>0L) return false;

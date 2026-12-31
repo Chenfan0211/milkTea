@@ -28,12 +28,14 @@ public class PromotionRefundReconcileJob {
 
     @Scheduled(cron="0 */5 * * * *",zone="Asia/Shanghai")
     public void reconcile() {
+        // 历史退款表和新资金凭证表使用不同的排序规则：按完整退款号字节比较。
+        // 原号为 VARCHAR(64)，256 字节覆盖全部 utf8mb4 字符，避免截断。
         String sql="select r.refund_no,r.order_no,r.order_id,r.amount,coalesce(t.attempt_count,0) attempt_count from refund r join orders o on o.id=r.order_id join split_snapshot s on s.order_id=o.id and s.deleted=0 "
-                + "left join promotion_refund_posting p on p.refund_no=r.refund_no left join fund_order_refund_target sv on sv.refund_no=r.refund_no "
-                + "left join fund_refund_retry t on t.refund_no=r.refund_no where r.status='SUCCESS' and r.deleted=0 "
+                + "left join promotion_refund_posting p on cast(p.refund_no as binary(256))=cast(r.refund_no as binary(256)) left join fund_order_refund_target sv on cast(sv.refund_no as binary(256))=cast(r.refund_no as binary(256)) "
+                + "left join fund_refund_retry t on cast(t.refund_no as binary(256))=cast(r.refund_no as binary(256)) where r.status='SUCCESS' and r.deleted=0 "
                 + "and (t.next_retry_at is null or t.next_retry_at<=current_timestamp) and ((s.promotion_rule_version is not null "
-                + "and ((o.funding_settlement_paid is not null and not exists(select 1 from fund_settlement_included_refund i where i.order_id=o.id and i.refund_no=r.refund_no)) or (o.funding_settlement_paid is null and r.id>coalesce(o.promotion_settlement_refund_max_id,0))) and p.refund_no is null) or (s.promotion_rule_version is null "
-                + "and sv.refund_no is null and ((o.funding_settlement_paid is not null and not exists(select 1 from fund_settlement_included_refund i where i.order_id=o.id and i.refund_no=r.refund_no)) or (o.funding_settlement_paid is null and r.complete_time>=s.create_time)) and r.complete_time>=(select case when exists(select 1 from settlement_record sr where sr.order_id=o.id and sr.fund_channel='STORED_VALUE' and sr.deleted=0) then effective_time else order_refund_effective_time end from funding_hardening_cutover where id=1))) "
+                + "and ((o.funding_settlement_paid is not null and not exists(select 1 from fund_settlement_included_refund i where i.order_id=o.id and cast(i.refund_no as binary(256))=cast(r.refund_no as binary(256)))) or (o.funding_settlement_paid is null and r.id>coalesce(o.promotion_settlement_refund_max_id,0))) and p.refund_no is null) or (s.promotion_rule_version is null "
+                + "and sv.refund_no is null and ((o.funding_settlement_paid is not null and not exists(select 1 from fund_settlement_included_refund i where i.order_id=o.id and cast(i.refund_no as binary(256))=cast(r.refund_no as binary(256)))) or (o.funding_settlement_paid is null and r.complete_time>=s.create_time)) and r.complete_time>=(select case when exists(select 1 from settlement_record sr where sr.order_id=o.id and sr.fund_channel='STORED_VALUE' and sr.deleted=0) then effective_time else order_refund_effective_time end from funding_hardening_cutover where id=1))) "
                 + "order by coalesce(t.next_retry_at,r.create_time),r.id limit 100";
         for(Map<String,Object> task:jdbc.queryForList(sql)) {
             String refundNo=String.valueOf(task.get("refund_no"));

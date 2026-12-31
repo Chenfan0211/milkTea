@@ -311,7 +311,7 @@ public class StoredValueSettlementTransferJob {
             jdbc.update("update stored_value_funding_return set released=1,release_time=current_timestamp,release_evidence_no=? where id=? and source_epoch=? and released=0 "
                     + "and exists(select 1 from orders o where o.id=? and o.status='CANCELED') "
                     + "and not exists(select 1 from settlement_record sr where sr.order_id=? and sr.fund_channel='STORED_VALUE' and sr.deleted=0) "
-                    + "and not exists(select 1 from refund_dispatch_history h join orders o on o.order_no=h.order_no where o.id=? and h.review_status='CONFLICT') "
+                    + "and not exists(select 1 from refund_dispatch_history h join orders o on CAST(o.order_no AS BINARY(256))=CAST(h.order_no AS BINARY(256)) where o.id=? and h.review_status='CONFLICT') "
                     + "and not exists(select 1 from balance_pay_intent b join orders o on o.order_no=b.order_no where o.id=? and b.deleted=0 and b.status='REVIEW') "
                     + "and not exists(select 1 from stored_value_fund_transfer tr where tr.order_id=?)",
                     "CANCELED:"+orderId,number(r,"id"),number(r,"source_epoch"),orderId,orderId,orderId,orderId,orderId);

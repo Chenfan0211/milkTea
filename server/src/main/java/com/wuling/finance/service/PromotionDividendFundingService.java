@@ -137,11 +137,11 @@ public class PromotionDividendFundingService {
                 + "coalesce(f.missing_proof_amount,0) as missing_proof_amount,"
                 + "coalesce(f.review_count,0) as review_count,coalesce(f.review_amount,0) as review_amount,b.status as batch_status, "
                 + "(select count(*) from refund r join split_snapshot s on s.order_id=r.order_id join orders o on o.id=r.order_id "
-                + "left join promotion_refund_posting p on p.refund_no=r.refund_no where s.promotion_completed_date=b.stat_date "
-                + "and s.deleted=0 and r.deleted=0 and ((o.funding_settlement_paid is not null and not exists(select 1 from fund_settlement_included_refund i where i.order_id=o.id and i.refund_no=r.refund_no)) "
+                + "left join promotion_refund_posting p on CAST(p.refund_no AS BINARY(256))=CAST(r.refund_no AS BINARY(256)) where s.promotion_completed_date=b.stat_date "
+                + "and s.deleted=0 and r.deleted=0 and ((o.funding_settlement_paid is not null and not exists(select 1 from fund_settlement_included_refund i where i.order_id=o.id and CAST(i.refund_no AS BINARY(256))=CAST(r.refund_no AS BINARY(256)))) "
                 + "or (o.funding_settlement_paid is null and r.id>coalesce(o.promotion_settlement_refund_max_id,0))) "
                 + "and (r.status='REFUNDING' or (r.status='SUCCESS' and p.refund_no is null))) "
-                + "+(select count(*) from refund_dispatch_history h join orders o on o.order_no=h.order_no join split_snapshot s on s.order_id=o.id where h.review_status='CONFLICT' and s.deleted=0 and s.promotion_completed_date=b.stat_date) "
+                + "+(select count(*) from refund_dispatch_history h join orders o on CAST(o.order_no AS BINARY(256))=CAST(h.order_no AS BINARY(256)) join split_snapshot s on s.order_id=o.id where h.review_status='CONFLICT' and s.deleted=0 and s.promotion_completed_date=b.stat_date) "
                 + "+(select count(*) from balance_pay_intent i join orders o on o.order_no=i.order_no join split_snapshot s on s.order_id=o.id where i.status='REVIEW' and i.deleted=0 and s.deleted=0 and s.promotion_completed_date=b.stat_date) as pending_refund "
                 + "from promotion_dividend_detail d join promotion_dividend_batch b on b.id=d.batch_id left join (select detail_id,"
                 + "sum(case when status='SUCCESS' then case when direction='PAY' then amount else -amount end else 0 end) as net,"
@@ -352,12 +352,12 @@ public class PromotionDividendFundingService {
 
     private boolean pendingRefund(Map<String, Object> batch) {
         Long count = jdbc.queryForObject("select count(*) from refund r join split_snapshot s on s.order_id=r.order_id "
-                + "join orders o on o.id=r.order_id left join promotion_refund_posting p on p.refund_no=r.refund_no "
+                + "join orders o on o.id=r.order_id left join promotion_refund_posting p on CAST(p.refund_no AS BINARY(256))=CAST(r.refund_no AS BINARY(256)) "
                 + "where s.promotion_completed_date=? and s.deleted=0 and r.deleted=0 "
-                + "and ((o.funding_settlement_paid is not null and not exists(select 1 from fund_settlement_included_refund i where i.order_id=o.id and i.refund_no=r.refund_no)) "
+                + "and ((o.funding_settlement_paid is not null and not exists(select 1 from fund_settlement_included_refund i where i.order_id=o.id and CAST(i.refund_no AS BINARY(256))=CAST(r.refund_no AS BINARY(256)))) "
                 + "or (o.funding_settlement_paid is null and r.id>coalesce(o.promotion_settlement_refund_max_id,0))) "
                 + "and (r.status='REFUNDING' or (r.status='SUCCESS' and p.refund_no is null))", Long.class, batch.get("stat_date"));
-        Long conflict=jdbc.queryForObject("select count(*) from refund_dispatch_history h join orders o on o.order_no=h.order_no join split_snapshot s on s.order_id=o.id where h.review_status='CONFLICT' and s.deleted=0 and s.promotion_completed_date=?",Long.class,batch.get("stat_date"));
+        Long conflict=jdbc.queryForObject("select count(*) from refund_dispatch_history h join orders o on CAST(o.order_no AS BINARY(256))=CAST(h.order_no AS BINARY(256)) join split_snapshot s on s.order_id=o.id where h.review_status='CONFLICT' and s.deleted=0 and s.promotion_completed_date=?",Long.class,batch.get("stat_date"));
         return count != null && count > 0L || conflict!=null && conflict>0L || pendingBalanceReview(batch.get("stat_date"));
     }
 

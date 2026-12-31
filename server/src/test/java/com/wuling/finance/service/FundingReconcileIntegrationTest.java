@@ -29,9 +29,9 @@ class FundingReconcileIntegrationTest {
         jdbc.execute("create table stored_value_settlement_task(order_id bigint,next_retry_at datetime)");
         jdbc.execute("create table stored_value_recharge_collect_request(id bigint primary key,request_no varchar(64),source_no varchar(128),amount bigint,status varchar(16),created_at datetime,next_retry_at datetime)");
         jdbc.execute("create table stored_value_recharge_collect(source_no varchar(128),request_no varchar(64),status varchar(16),receipt_fee_amount bigint,fee_posted int,next_retry_at datetime)");
-        jdbc.execute("create table stored_value_funding_lot(source_no varchar(128),source_channel varchar(16),amount bigint,transaction_id varchar(128),merchant_no varchar(64))");
+        jdbc.execute("create table stored_value_funding_lot(source_no varchar_ignorecase(128),source_channel varchar_ignorecase(16),amount bigint,transaction_id varchar_ignorecase(128),merchant_no varchar_ignorecase(64))");
         jdbc.execute("create table stored_value_settlement_fund(settlement_id bigint,source_key varchar(128),target_amount bigint,source_channel varchar(16),status varchar(16))");
-        jdbc.execute("create table payment(order_no varchar(64),deleted int,channel varchar(16),biz_type varchar(32),standard_status varchar(16),fund_merchant_no varchar(64),transaction_id varchar(128),amount bigint)");
+        jdbc.execute("create table payment(order_no varchar_ignorecase(64),deleted int,channel varchar_ignorecase(16),biz_type varchar(32),standard_status varchar(16),fund_merchant_no varchar_ignorecase(64),transaction_id varchar_ignorecase(128),amount bigint)");
         jdbc.execute("create table settlement_record(id bigint primary key,order_id bigint,order_no varchar(64),deleted int,status varchar(16),fund_channel varchar(16),amount bigint,divide_status varchar(16),divide_merchant_no varchar(64),divide_receiver_no varchar(64),yeepay_divide_detail_no varchar(64))");
         jdbc.execute("create table withdrawal_dispatch_task(request_no varchar(64),amount bigint,state varchar(16),create_time datetime,next_retry_at datetime,last_error varchar(255))");
         jdbc.execute("create table withdrawal(withdraw_no varchar(64),deleted int,status varchar(16),amount bigint,payout_channel varchar(16),actual_received_amount bigint,fee bigint,provider_settlement_no varchar(128))");
@@ -63,5 +63,13 @@ class FundingReconcileIntegrationTest {
         assertEquals("RESOLVED",jdbc.queryForObject("select status from reconcile_issue where funding_key=?",String.class,fee));
         jdbc.update("update promotion_dividend_fund_request set status='REVIEW' where request_no='DIV1'");
         assertTrue(service.outstanding(fee));
+
+        // Both production collations are case-insensitive, but fund identities must match byte-for-byte.
+        jdbc.update("insert into stored_value_funding_lot values('RECHARGE-EXACT','WXPAY',100,'TRADE-EXACT','MERCHANT1')");
+        jdbc.update("insert into payment values('RECHARGE-EXACT',0,'wxpay','STORED_VALUE','PAID','MERCHANT1','TRADE-EXACT',100)");
+        jdbc.update("insert into stored_value_funding_lot values('RECHARGE-MISMATCH','WXPAY',100,'TRADE-PREFIX-A','MERCHANT1')");
+        jdbc.update("insert into payment values('RECHARGE-MISMATCH',0,'WXPAY','STORED_VALUE','PAID','MERCHANT1','TRADE-PREFIX-a',100)");
+        assertFalse(service.outstanding("FUND_SOURCE_MISMATCH:RECHARGE_SOURCE:RECHARGE-EXACT"));
+        assertTrue(service.outstanding("FUND_SOURCE_MISMATCH:RECHARGE_SOURCE:RECHARGE-MISMATCH"));
     }
 }

@@ -126,10 +126,10 @@ public class PromotionDividendService {
         }
         // 退款资金冲正失败时暂缓该日统计，待原资金异常处理后统一结算。
         Long pendingRefund = jdbc.queryForObject("select count(*) from refund r join split_snapshot s on s.order_id=r.order_id join orders o on o.id=r.order_id "
-                        + "left join promotion_refund_posting p on p.refund_no=r.refund_no where s.promotion_completed_date=? "
-                        + "and r.status='SUCCESS' and r.deleted=0 and ((o.funding_settlement_paid is not null and not exists(select 1 from fund_settlement_included_refund i where i.order_id=o.id and i.refund_no=r.refund_no)) "
+                        + "left join promotion_refund_posting p on CAST(p.refund_no AS BINARY(256))=CAST(r.refund_no AS BINARY(256)) where s.promotion_completed_date=? "
+                        + "and r.status='SUCCESS' and r.deleted=0 and ((o.funding_settlement_paid is not null and not exists(select 1 from fund_settlement_included_refund i where i.order_id=o.id and CAST(i.refund_no AS BINARY(256))=CAST(r.refund_no AS BINARY(256)))) "
                         + "or (o.funding_settlement_paid is null and r.id>coalesce(o.promotion_settlement_refund_max_id,0))) and p.refund_no is null", Long.class, date);
-        Long conflict=jdbc.queryForObject("select count(*) from refund_dispatch_history h join orders o on o.order_no=h.order_no join split_snapshot s on s.order_id=o.id where h.review_status='CONFLICT' and s.deleted=0 and s.promotion_completed_date=?",Long.class,date);
+        Long conflict=jdbc.queryForObject("select count(*) from refund_dispatch_history h join orders o on CAST(o.order_no AS BINARY(256))=CAST(h.order_no AS BINARY(256)) join split_snapshot s on s.order_id=o.id where h.review_status='CONFLICT' and s.deleted=0 and s.promotion_completed_date=?",Long.class,date);
         Long paymentReview=jdbc.queryForObject("select count(*) from balance_pay_intent i join orders o on o.order_no=i.order_no join split_snapshot s on s.order_id=o.id where i.status='REVIEW' and i.deleted=0 and s.deleted=0 and s.promotion_completed_date=?",Long.class,date);
         if (pendingRefund != null && pendingRefund > 0 || conflict!=null && conflict>0L || paymentReview!=null && paymentReview>0L) {
             jdbc.update("update promotion_dividend_batch set status='ADJUSTMENT_PENDING' where stat_date=? and status='SETTLED'", date);

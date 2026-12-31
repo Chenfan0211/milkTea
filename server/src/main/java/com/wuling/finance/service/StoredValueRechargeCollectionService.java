@@ -73,7 +73,7 @@ public class StoredValueRechargeCollectionService {
 
     void collect(String orderNo) {
         var saved = jdbc.queryForList("select c.request_no,r.status as request_status from stored_value_recharge_collect c "
-                + "left join stored_value_recharge_collect_request r on r.request_no=c.request_no where c.source_no=?", orderNo);
+                + "left join stored_value_recharge_collect_request r on CAST(r.request_no AS BINARY(256))=CAST(c.request_no AS BINARY(256)) where c.source_no=?", orderNo);
         if (saved.isEmpty()) return;
         Long verifiedAmount = saved.get(0).get("request_no") == null || "FAIL".equals(saved.get(0).get("request_status"))
                 ? verifyClearing(orderNo) : null;
@@ -192,10 +192,10 @@ public class StoredValueRechargeCollectionService {
     }
 
     private List<Map<String,Object>> rechargeEvidence(String orderNo) {
-        return jdbc.queryForList("select l.amount,l.merchant_no,l.transaction_id from stored_value_funding_lot l join stored_value_order o on o.order_no=l.source_no "
-                + "where l.source_no=? and l.source_channel='YEEPAY' and o.pay_status='PAID' and o.transaction_id=l.transaction_id and exists("
+        return jdbc.queryForList("select l.amount,l.merchant_no,l.transaction_id from stored_value_funding_lot l join stored_value_order o on CAST(o.order_no AS BINARY(512))=CAST(l.source_no AS BINARY(512)) "
+                + "where l.source_no=? and l.source_channel='YEEPAY' and o.pay_status='PAID' and CAST(o.transaction_id AS BINARY(512))=CAST(l.transaction_id AS BINARY(512)) and exists("
                 + "select 1 from payment p where p.biz_type='STORED_VALUE' and p.order_no=o.order_no and p.channel='YEEPAY' and p.standard_status='PAID' "
-                + "and p.transaction_id=l.transaction_id and p.amount=l.amount and p.deleted=0 and (p.fund_merchant_no is null or p.fund_merchant_no=l.merchant_no))", orderNo);
+                + "and CAST(p.transaction_id AS BINARY(512))=CAST(l.transaction_id AS BINARY(512)) and p.amount=l.amount and p.deleted=0 and (p.fund_merchant_no is null or CAST(p.fund_merchant_no AS BINARY(256))=CAST(l.merchant_no AS BINARY(256))))", orderNo);
     }
 
     static String matchedDetail(Map<?, ?> response, String merchant, long amount) {
