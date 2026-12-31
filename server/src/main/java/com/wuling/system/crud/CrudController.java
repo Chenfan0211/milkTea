@@ -22,6 +22,13 @@ import java.util.Set;
 public class CrudController {
 
     private final CrudService crudService;
+    @org.springframework.beans.factory.annotation.Autowired
+    private com.wuling.auth.service.AdminRbacGuard guard;
+
+    private void checkFinanceAccess(String resource) {
+        if ("withdrawals".equals(resource)) guard.assertMenuAccess("finance_withdraw","提现管理");
+        if ("reconciles".equals(resource)) guard.assertMenuAccess("finance_reconcile","资金对账");
+    }
 
     public CrudController(CrudService crudService) {
         this.crudService = crudService;
@@ -38,6 +45,7 @@ public class CrudController {
                                                         @RequestParam(defaultValue = "1") long current,
                                                         @RequestParam(defaultValue = "10") long size,
                                                         @RequestParam Map<String, String> params) {
+        checkFinanceAccess(resource);
         params.remove("current");
         params.remove("size");
 
@@ -65,12 +73,14 @@ public class CrudController {
 
     @GetMapping("/{resource}/{id}")
     public Result<Map<String, Object>> detail(@PathVariable String resource, @PathVariable long id) {
+        checkFinanceAccess(resource);
         return Result.ok(crudService.getOne(resource, id));
     }
 
     @PostMapping("/{resource}")
     public Result<Map<String, Object>> create(@PathVariable String resource,
                                               @RequestBody Map<String, Object> payload) {
+        checkFinanceAccess(resource);
         return Result.ok(crudService.create(resource, payload));
     }
 
@@ -78,11 +88,13 @@ public class CrudController {
     public Result<Map<String, Object>> update(@PathVariable String resource,
                                               @PathVariable long id,
                                               @RequestBody Map<String, Object> payload) {
+        checkFinanceAccess(resource);
         return Result.ok(crudService.update(resource, id, payload));
     }
 
     @DeleteMapping("/{resource}/{id}")
     public Result<Void> delete(@PathVariable String resource, @PathVariable long id) {
+        checkFinanceAccess(resource);
         crudService.delete(resource, id);
         return Result.ok();
     }

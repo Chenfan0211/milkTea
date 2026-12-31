@@ -1,0 +1,194 @@
+page {
+  background: var(--page-bg);
+}
+.promotion-page {
+  min-height: 100vh;
+  height: 100vh;
+  display: flex;
+  flex-direction: column;
+}
+.promotion-scroll {
+  flex: 1;
+  height: 0;
+}
+.promotion-content {
+  padding: var(--page-gutter);
+  padding-bottom: 40rpx;
+}
+.promotion-tabs {
+  display: flex;
+  background: var(--card-bg);
+  flex: none;
+}
+.promotion-tab {
+  flex: 1;
+  text-align: center;
+  padding: 20rpx 4rpx;
+  font-size: var(--font-sm);
+  color: var(--text-secondary);
+  border-bottom: 4rpx solid transparent;
+}
+.promotion-tab.is-active {
+  color: var(--brand-green);
+  border-bottom-color: var(--brand-green);
+  font-weight: 600;
+}
+.promotion-card {
+  padding: 24rpx;
+  border-radius: var(--radius-lg);
+  background: var(--card-bg);
+  margin-bottom: 20rpx;
+  box-shadow: var(--shadow-card);
+}
+.promotion-identity {
+  background: var(--brand-soft);
+}
+.promotion-stat-row {
+  display: flex;
+  justify-content: space-between;
+  text-align: center;
+  margin-top: 20rpx;
+}
+.promotion-stat-row > view {
+  flex: 1;
+  min-width: 0;
+}
+.promotion-heading {
+  display: block;
+  color: var(--text-main);
+  font-size: var(--font-base);
+  font-weight: 600;
+}
+.promotion-amount {
+  display: block;
+  font-size: var(--font-display);
+  font-weight: 600;
+  color: var(--brand-dark);
+  margin-top: 12rpx;
+}
+.promotion-value {
+  display: block;
+  font-size: var(--font-lg);
+  font-weight: 600;
+  color: var(--brand-green);
+  overflow-wrap: break-word;
+}
+.promotion-label {
+  display: block;
+  font-size: var(--font-sm);
+  color: var(--text-secondary);
+  margin-top: 8rpx;
+}
+.promotion-note {
+  display: block;
+  font-size: var(--font-sm);
+  color: var(--text-secondary);
+  line-height: 1.6;
+  margin-top: 12rpx;
+}
+.promotion-button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  margin-top: 20rpx;
+  padding: 20rpx 24rpx;
+  border-radius: var(--radius-pill);
+  color: #ffffff;
+  background: var(--brand-green);
+  font-size: var(--font-base);
+  font-weight: 600;
+  text-align: center;
+}
+.promotion-button--secondary {
+  color: var(--brand-green);
+  background: var(--brand-soft);
+}
+.promotion-qr {
+  text-align: center;
+}
+.promotion-code-image {
+  display: block;
+  width: 320rpx;
+  height: 320rpx;
+  margin: 20rpx auto;
+}
+.promotion-qr-actions {
+  display: flex;
+  gap: 12rpx;
+}
+.promotion-qr-actions > view {
+  flex: 1;
+  min-width: 0;
+}
+.promotion-state {
+  padding: 40rpx 20rpx;
+  text-align: center;
+  color: var(--text-secondary);
+  font-size: var(--font-base);
+}
+.promotion-input {
+  background: var(--page-bg);
+  padding: 20rpx;
+  border-radius: var(--radius-md);
+  margin-top: 16rpx;
+  font-size: var(--font-base);
+  color: var(--text-main);
+}
+.promotion-list-row,
+.promotion-amount-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12rpx;
+}
+.promotion-list-main {
+  flex: 1;
+  min-width: 0;
+}
+.promotion-fan-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.promotion-avatar {
+  width: 80rpx;
+  height: 80rpx;
+  border-radius: var(--radius-pill);
+  flex: none;
+}
+.promotion-tag {
+  display: inline-block;
+  padding: 8rpx 16rpx;
+  border-radius: var(--radius-pill);
+  color: var(--brand-green);
+  background: var(--brand-soft);
+  font-size: var(--font-sm);
+  margin-top: 12rpx;
+}
+.promotion-link {
+  color: var(--brand-green);
+  font-size: var(--font-base);
+  padding: 12rpx 0;
+}
+.promotion-input--amount {
+  flex: 1;
+  min-width: 0;
+}
+.promotion-subtabs {
+  padding: 0 20rpx;
+}
+.promotion-payout-links {
+  justify-content: space-around;
+  margin-top: 20rpx;
+}
+
+.promotion-purchase-row {
+  margin-top: 20rpx;
+  padding-top: 20rpx;
+  border-top: 2rpx solid var(--line-color);
+}
+.promotion-identities {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8rpx;
+}

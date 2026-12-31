@@ -71,6 +71,7 @@ function checkWxml(file) {
 
 const wxmlFiles = [
   ...walk(path.join(root, 'pages')),
+  ...walk(path.join(root, 'packagePromotion')),
   ...walk(path.join(root, 'components')),
   ...walk(path.join(root, 'custom-tab-bar'))
 ].filter(file => file.endsWith('.wxml'));

@@ -335,8 +335,10 @@ assert.ok(fs.existsSync(imagePath), '缺少 3x 储值卡横幅图');
     '储值模拟入账必须支持 STORED_VALUE_DEMO_ENABLED 且默认开启'
   );
   assert.ok(
-    controllerJava.includes('storedValueDemoEnabled') && controllerJava.includes('isMockChannel()'),
-    '模拟入账必须同时受配置开关与 mock 支付通道约束'
+    /boolean\s+mockCollection\s*=\s*"MOCK"\.equalsIgnoreCase\(paymentService\.storedValueCollectChannel\(orderNo\)\)/.test(
+      controllerJava
+    ) && /if\s*\(storedValueDemoEnabled\s*&&\s*mockCollection\)/.test(controllerJava),
+    '模拟入账必须同时受配置开关与原订单实际收款通道约束'
   );
   assert.ok(
     controllerJava.includes('markPaid(orderNo, "DEMO-" + orderNo, null, order.getAmount())'),

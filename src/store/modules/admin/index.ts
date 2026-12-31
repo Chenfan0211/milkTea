@@ -1738,25 +1738,29 @@ export const useAdminStore = defineStore(SetupStoreId.Admin, () => {
    * @param subjectId 主体 id
    * @param amount    提现金额，单位：**元**（内部换算为分后传后端）
    */
-  async function applyWithdraw(subjectId: number, amount: number) {
+  async function applyWithdraw(subjectId: number, amount: number, fundChannel?: string, clientRequestId?: string) {
     const accounts = ensure('subjectAccounts');
     const acc = accounts.find((a: any) => a.subjectId === subjectId);
     if (!acc) {
       window.$message?.warning('该经营方无记账账户');
-      return;
+      return false;
     }
     if (acc.roleType === 'platform') {
       window.$message?.warning('平台账户不支持提现');
-      return;
+      return false;
     }
     if (!(amount > 0)) {
       window.$message?.warning('提现金额必须大于 0');
-      return;
+      return false;
     }
     const amountFen = Math.round(amount * 100);
+    if (!Number.isSafeInteger(amountFen) || Number(amount.toFixed(2)) !== amount) {
+      window.$message?.warning('提现金额必须精确到分');
+      return false;
+    }
     if (amountFen > acc.availableBalance) {
       window.$message?.error('可提现余额不足');
-      return;
+      return false;
     }
     // 后端 apply 需要「发起人 app_user.id」用于记录申请人。
     // 说明：subject_account 表本身**不含**用户字段（已核对表结构），
@@ -1766,21 +1770,33 @@ export const useAdminStore = defineStore(SetupStoreId.Admin, () => {
     const ownerUserId = Number(subject?.boundUserId ?? 0);
     if (!ownerUserId) {
       window.$message?.error('该主体未绑定用户，无法代发起提现；请先在主体管理中绑定用户');
-      return;
+      return false;
     }
     // 校验该用户确实存在且未删除，避免绑定了失效用户
     // app_user 主键即 id（接口无 userId 字段），主体上的 bound_user_id 存的就是该 id
     const owner = ensure('users').find((u: any) => u.id === ownerUserId);
     if (!owner || owner.deleted) {
       window.$message?.error('该主体绑定的用户不存在或已删除，无法代发起提现');
-      return;
+      return false;
     }
     const userId = Number(owner.id);
     const roleType = String(acc.roleType || '').toUpperCase();
-    await adminApplyWithdrawApi(userId, subjectId, roleType, amountFen);
+    const withdrawal = await adminApplyWithdrawApi(
+      userId,
+      subjectId,
+      roleType,
+      amountFen,
+      fundChannel,
+      clientRequestId
+    );
+    if (!withdrawal?.withdrawNo) {
+      window.$message?.warning('提现申请结果待确认，请使用原请求重试');
+      return false;
+    }
     await loadRemote('withdrawals');
     await loadRemote('subjectAccounts');
     await loadRemote('fundFlows');
+    return true;
   }
 
   /** 冻结账户余额（走后端接口；成功后再刷新本地账户镜像） */

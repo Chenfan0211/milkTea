@@ -7,6 +7,11 @@ import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.bind.annotation.RequestHeader;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.HttpStatus;
+import org.springframework.web.server.ResponseStatusException;
+import com.wuling.common.security.InternalFundsSigner;
 
 import java.util.Map;
 
@@ -23,6 +28,11 @@ public class YeepayNotifyInternalController {
 
     private final MerchantOnboardService onboardService;
     private final OrderDivideService divideService;
+    private String callbackSecret;
+    @Value("${app.pay.callback-secret:}")
+    void setCallbackSecret(String secret) { callbackSecret=secret; }
+    @org.springframework.beans.factory.annotation.Autowired
+    private com.wuling.finance.service.StoredValueRechargeCollectionService storedValueCollection;
 
     public YeepayNotifyInternalController(MerchantOnboardService onboardService,
                                           OrderDivideService divideService) {
@@ -37,7 +47,10 @@ public class YeepayNotifyInternalController {
      * {@code PENDING_ONBOARD} 的结算记录，此时可以分出去了。
      */
     @PostMapping("/onboard-notify")
-    public Map<String, Object> onboardNotify(@RequestBody Map<String, Object> body) {
+    public Map<String, Object> onboardNotify(@RequestBody Map<String, Object> body,
+                                              @RequestHeader(value=InternalFundsSigner.TIMESTAMP_HEADER,required=false) String timestamp,
+                                              @RequestHeader(value=InternalFundsSigner.SIGNATURE_HEADER,required=false) String signature) {
+        String path="/internal/yeepay/onboard-notify";authorize(path,body,timestamp,signature);
         String requestNo = str(body, "requestNo");
         String status = str(body, "applicationStatus");
         String merchantNo = str(body, "merchantNo");
@@ -58,7 +71,7 @@ public class YeepayNotifyInternalController {
                 log.warn("入驻完成补分账触发失败 requestNo={} err={}", requestNo, e.getMessage());
             }
         }
-        return Map.of("ok", true);
+        return InternalFundsSigner.signedResponse(callbackSecret,path,signature,Map.of("ok",true));
     }
 
     /**
@@ -71,13 +84,20 @@ public class YeepayNotifyInternalController {
      * <p><b>幂等</b>：易宝最多重试 9 次通知，重复调用安全。
      */
     @PostMapping("/clearing-notify")
-    public Map<String, Object> clearingNotify(@RequestBody Map<String, Object> body) {
+    public Map<String, Object> clearingNotify(@RequestBody Map<String, Object> body,
+                                               @RequestHeader(value=InternalFundsSigner.TIMESTAMP_HEADER,required=false) String timestamp,
+                                               @RequestHeader(value=InternalFundsSigner.SIGNATURE_HEADER,required=false) String signature) {
+        String path="/internal/yeepay/clearing-notify";authorize(path,body,timestamp,signature);
         String orderNo = str(body, "orderNo");
         String status = str(body, "status");
         String settleAmount = str(body, "ypSettleAmount");
         log.info("收到易宝清算通知 orderNo={} status={} ypSettleAmount={}",
                 orderNo, status, settleAmount);
         if ("SUCCESS".equalsIgnoreCase(status)) {
+            if (orderNo != null && orderNo.startsWith("CZ")) {
+                storedValueCollection.clearingSucceeded(orderNo);
+                return InternalFundsSigner.signedResponse(callbackSecret,path,signature,Map.of("ok",true));
+            }
             try {
                 divideService.onClearingSuccess(orderNo);
             } catch (Exception e) {
@@ -85,7 +105,11 @@ public class YeepayNotifyInternalController {
                 log.warn("清算后触发分账失败 orderNo={} err={}", orderNo, e.getMessage());
             }
         }
-        return Map.of("ok", true);
+        return InternalFundsSigner.signedResponse(callbackSecret,path,signature,Map.of("ok",true));
+    }
+
+    private void authorize(String path,Map<String,Object> body,String timestamp,String signature) {
+        if (!InternalFundsSigner.verify(callbackSecret,path,body,timestamp,signature)) throw new ResponseStatusException(HttpStatus.FORBIDDEN,"易宝内部通知未通过认证");
     }
 
     private String str(Map<String, Object> body, String key) {

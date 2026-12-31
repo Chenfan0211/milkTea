@@ -2,12 +2,15 @@ package com.wuling.trade.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.wuling.common.api.ResultCode;
 import com.wuling.common.exception.BusinessException;
 import com.wuling.common.mq.MqConstants;
 import com.wuling.common.mq.event.CouponEvent;
 import com.wuling.common.mq.event.OrderRefundedEvent;
+import com.wuling.common.mq.event.MallPromotionMath;
+import com.wuling.common.mq.event.MallPromotionSnapshot;
 import com.wuling.common.outbox.OutboxService;
 import com.wuling.trade.dto.OrderDTO;
 import com.wuling.trade.entity.MallAfterSale;
@@ -22,6 +25,7 @@ import com.wuling.trade.mapper.PaymentMapper;
 import com.wuling.trade.mapper.RefundMapper;
 import com.wuling.trade.pay.storedvalue.StoredValueBalancePort;
 import com.wuling.trade.port.SettlementQueryPort;
+import com.wuling.trade.port.SignedFundsClient;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -118,6 +122,7 @@ public class RefundService {
     @Autowired(required = false)
     @org.springframework.beans.factory.annotation.Qualifier("serverInternalRestClient")
     private org.springframework.web.client.RestClient serverInternalRestClient;
+    @Value("${app.pay.callback-secret:}") private String callbackSecret;
 
     public RefundService(OrderMapper orderMapper,
                          OrderItemMapper orderItemMapper,
@@ -175,6 +180,7 @@ public class RefundService {
         if ("PENDING".equalsIgnoreCase(order.getRefundStatus())) {
             throw new BusinessException(ResultCode.BAD_REQUEST, "订单退款处理中，请勿重复申请");
         }
+        assertNoUnverifiedFailedRefund(order.getOrderNo());
         LocalDateTime now = LocalDateTime.now();
         Refund refund = new Refund();
         refund.setRefundNo(nextNo());
@@ -184,9 +190,14 @@ public class RefundService {
         refund.setAmount(afterSale.getRefundAmount());
         refund.setOriginalAmount(order.getPaidAmount());
         refund.setStatus(STATUS_REFUNDING);
+        refund.setDispatchState("READY");
         refund.setReason(reason);
         refund.setApplyTime(now);
         SettlementQueryPort.SettlementStatus settlement = settlementQueryPort.query(order.getId());
+        if(OrderService.STATUS_COMPLETED.equals(order.getStatus()) && order.getPromotionSettlementPaid()==null
+                && refund.getAmount()<refund.getOriginalAmount() && (settlement==null || !settlement.isHasSettlement())) {
+            throw new BusinessException(ResultCode.BAD_REQUEST,"已完成商城订单的原分账快照尚未落地，请等待后再进行部分退款");
+        }
         if (settlement != null && settlement.isLegacyInvestorShare()
                 && refund.getAmount() < refund.getOriginalAmount()) {
             throw new BusinessException(ResultCode.BAD_REQUEST,
@@ -198,7 +209,7 @@ public class RefundService {
         }
         refundMapper.insert(refund);
         orderService.markRefundPending(order);
-        applyToGateway(refund);
+        prepareRefundIntent(refund);
         scheduleQuickRecheck(refund);
         return refund;
     }
@@ -207,6 +218,7 @@ public class RefundService {
     public OrderDTO refund(String orderNo, String reason) {
         Order order = orderService.lockForUpdate(orderNo);
         validateRefundable(order);
+        assertNoUnverifiedFailedRefund(orderNo);
 
         LocalDateTime now = LocalDateTime.now();
         Refund refund = new Refund();
@@ -216,6 +228,7 @@ public class RefundService {
         refund.setAmount(order.getPaidAmount());
         refund.setOriginalAmount(order.getPaidAmount());
         refund.setStatus(STATUS_REFUNDING);
+        refund.setDispatchState("READY");
         refund.setReason(reason);
         refund.setApplyTime(now);
         refundMapper.insert(refund);
@@ -223,9 +236,8 @@ public class RefundService {
         // 订单先标记「退款中」，真正的 REFUNDED 等退款成功回调再置
         orderService.markRefundPending(order);
 
-        // 调用三方退款下单（放本方法尾部：事务仍持有行锁，但下单失败走 FAILED 不抛异常，
-        // 避免事务回滚把 REFUNDING 记录也回滚掉 —— 失败也应有记录可查/可重试）
-        applyToGateway(refund);
+        // 先提交退款意图，快查或定时任务在独立事务领取原退款号后发往渠道。
+        prepareRefundIntent(refund);
 
         // 若受理后仍是 REFUNDING，安排一次延迟主动查询：
         // 微信退款结果通知（refund-notify）可能因域名不可达 / 验签失败而丢失，
@@ -236,10 +248,8 @@ public class RefundService {
         return orderService.toDTO(order, loadItems(order.getId()));
     }
 
-    /**
-     * 调用支付通道发起退款；同步失败置 FAILED（订单保持退款前状态，可重试）。
-     */
-    private void applyToGateway(Refund refund) {
+    /** 在创建事务固化原支付总额，不执行外部资金动作。 */
+    private void prepareRefundIntent(Refund refund) {
         Payment payment = paidPayment(refund.getOrderNo());
         long originalTotal = payment != null && payment.getAmount() != null ? payment.getAmount()
                 : refund.getOriginalAmount() != null ? refund.getOriginalAmount() : refund.getAmount();
@@ -250,27 +260,68 @@ public class RefundService {
             amountSnapshot.setOriginalAmount(originalTotal);
             refundMapper.updateById(amountSnapshot);
         }
-        if (payment != null && PaymentService.isStoredValueChannel(payment.getChannel())) {
-            Order order = orderMapper.selectById(refund.getOrderId());
-            if (order == null) {
-                throw new BusinessException(ResultCode.NOT_FOUND, "原订单不存在");
-            }
-            // 整单保持原业务号；多次部分售后按售后单区分，重试仍复用同一个业务号。
-            String businessNo = "REFUND:" + refund.getOrderNo()
-                    + (refund.getAfterSaleId() == null ? "" : ":AS:" + refund.getAfterSaleId());
-            storedValueBalancePort.refund(order.getUserId(), refund.getAmount(),
-                    businessNo, order.getStoreSubjectId());
-            markSuccess(refund);
-            return;
-        }
+    }
 
+    /** 领取独立提交后才允许出款；失租且无法查明的原号保持 UNKNOWN。 */
+    public boolean processPendingRefund(String orderNo,String refundNo) {
+        RefundService transactionProxy=self==null?this:self.getObject();
+        String token=transactionProxy.claimReadyRefund(orderNo,refundNo);
+        return token==null?transactionProxy.syncRefundStatus(orderNo,refundNo)
+                :transactionProxy.dispatchClaimedRefund(orderNo,refundNo,token);
+    }
+
+    @Transactional(rollbackFor=Exception.class,isolation=Isolation.READ_COMMITTED)
+    public String claimReadyRefund(String orderNo,String refundNo) {
+        Refund refund=lockRefund(refundNo);
+        if(!orderNo.equals(refund.getOrderNo()))throw new BusinessException(ResultCode.BAD_REQUEST,"退款单与原订单不匹配");
+        if(!STATUS_REFUNDING.equals(refund.getStatus()) || !"READY".equals(refund.getDispatchState()))return null;
+        if(refundMapper.countArchivedConflicts(orderNo)>0)throw new BusinessException(ResultCode.BAD_REQUEST,"历史退款渠道证据冲突，暂停新请求");
+        Payment payment=paidPayment(orderNo);
+        if(payment==null || PaymentService.isStoredValueChannel(payment.getChannel()))return null;
+        if(payment.getAmount()!=null && !payment.getAmount().equals(refund.getOriginalAmount()))throw new BusinessException(ResultCode.BAD_REQUEST,"退款原支付总额变更，待核对");
+        PaymentGateway gateway=gatewayResolver.forPayment(payment);
+        String detail=refund.getDispatchDetailJson();
+        if("YEEPAY".equalsIgnoreCase(gateway.channel()) && detail==null){
+            List<Map<String,Object>> plan=loadDivideBackDetail(orderNo,refund,payment.getFundMerchantNo());
+            try {detail=JSON.writeValueAsString(plan);}
+            catch(Exception ex){throw new IllegalStateException("易宝归集请求明细无法固化",ex);}
+        }
+        String token=java.util.UUID.randomUUID().toString();
+        int attempts=refund.getDispatchAttemptCount()==null?1:refund.getDispatchAttemptCount()+1;
+        LocalDateTime started=LocalDateTime.now();
+        if(refundMapper.update(null,new LambdaUpdateWrapper<Refund>().eq(Refund::getId,refund.getId())
+                .eq(Refund::getRefundNo,refundNo).eq(Refund::getStatus,STATUS_REFUNDING).eq(Refund::getDispatchState,"READY")
+                .set(Refund::getDispatchState,"UNKNOWN").set(Refund::getDispatchToken,token)
+                .set(Refund::getDispatchStartedAt,started).set(Refund::getDispatchAttemptCount,attempts)
+                .set(Refund::getDispatchDetailJson,detail).set(Refund::getDispatchError,null))!=1)return null;
+        refund.setDispatchState("UNKNOWN"); refund.setDispatchToken(token);
+        refund.setDispatchStartedAt(started); refund.setDispatchAttemptCount(attempts); refund.setDispatchDetailJson(detail);
+        return token;
+    }
+
+    @Transactional(rollbackFor=Exception.class,isolation=Isolation.READ_COMMITTED)
+    public boolean dispatchClaimedRefund(String orderNo,String refundNo,String token) {
+        Refund refund=lockRefund(refundNo);
+        if(!orderNo.equals(refund.getOrderNo()) || !STATUS_REFUNDING.equals(refund.getStatus())
+                || !"UNKNOWN".equals(refund.getDispatchState()) || !token.equals(refund.getDispatchToken()))return false;
+        if(refundMapper.countArchivedConflicts(orderNo)>0)return false;
+        Payment payment=paidPayment(orderNo);
+        if(payment==null || PaymentService.isStoredValueChannel(payment.getChannel()))return false;
+        if(payment.getAmount()!=null && !payment.getAmount().equals(refund.getOriginalAmount()))throw new BusinessException(ResultCode.BAD_REQUEST,"退款原支付总额变更，待核对");
+        applyClaimedGateway(refund,payment);
+        return STATUS_SUCCESS.equals(refund.getStatus()) || STATUS_FAILED.equals(refund.getStatus());
+    }
+
+    private void applyClaimedGateway(Refund refund,Payment payment) {
+        long originalTotal=refund.getOriginalAmount();
         PaymentGateway gateway = gatewayResolver.forPayment(payment);
         PaymentGateway.RefundApplyResult result;
         // 归集明细只对易宝有意义：微信没有分账概念，传了反而多余。
         // 分流调用也保持既有测试与微信链路的调用形态不变。
         if ("YEEPAY".equalsIgnoreCase(gateway.channel())) {
-            java.util.List<java.util.Map<String, Object>> divideBackDetail =
-                    loadDivideBackDetail(refund.getOrderNo(), refund);
+            List<Map<String,Object>> divideBackDetail;
+            try {divideBackDetail=JSON.readValue(refund.getDispatchDetailJson(),new com.fasterxml.jackson.core.type.TypeReference<List<Map<String,Object>>>(){});}
+            catch(Exception ex){throw new IllegalStateException("易宝原退款归集明细缺失或损坏",ex);}
             result = gateway.refund(refund.getOrderNo(), refund.getRefundNo(), refund.getAmount(),
                     originalTotal, refund.getReason(), divideBackDetail);
         } else {
@@ -278,32 +329,19 @@ public class RefundService {
                     originalTotal, refund.getReason());
         }
 
-        if (result == null) {
-            // mock 通道不支持退款：保持 REFUNDING（由外部/定时补偿推进），不伪造成功
-            return;
-        }
-        if (result.unknown()) {
-            // 请求可能已受理；保留原退款号查单，不能进入可换号重试的FAILED。
-            log.warn("退款请求结果待确认，保留退款中 refundNo={}", refund.getRefundNo());
-            return;
-        }
-        if (result.accepted()) {
-            if (result.thirdRefundNo() != null) {
-                Refund patch = new Refund();
-                patch.setId(refund.getId());
-                patch.setThirdRefundNo(result.thirdRefundNo());
-                refundMapper.updateById(patch);
-                refund.setThirdRefundNo(result.thirdRefundNo());
-            }
-            return;
-        }
-        // 归集失败：钱已分给经营者且无法收回，本次退款由平台垫付。
-        // 必须在置失败之前上报对账异常 —— 否则垫付金额无人知晓、无从追偿。
-        // 上报失败不阻断退款流程（用户优先），但会记 ERROR 供人工补录。
-        if (result.collectFailed()) {
+        boolean accepted=result!=null && result.accepted();
+        if(result!=null && result.collectFailed()) {
             reportCollectFailure(refund, result.failReason());
         }
-        markFailed(refund, result.failReason());
+        String error=accepted?null:result==null?"渠道结果未知":result.failReason();
+        if(error!=null && error.length()>255)error=error.substring(0,255);
+        int changed=refundMapper.update(null,new LambdaUpdateWrapper<Refund>().eq(Refund::getId,refund.getId())
+                .eq(Refund::getRefundNo,refund.getRefundNo()).eq(Refund::getDispatchToken,refund.getDispatchToken())
+                .set(Refund::getDispatchToken,null).set(Refund::getDispatchState,accepted?"ACCEPTED":"UNKNOWN")
+                .set(Refund::getDispatchError,error).set(accepted && result.thirdRefundNo()!=null,Refund::getThirdRefundNo,result==null?null:result.thirdRefundNo()));
+        if(changed!=1)throw new IllegalStateException("退款渠道状态保存失败，保留原请求核查");
+        refund.setDispatchToken(null); refund.setDispatchState(accepted?"ACCEPTED":"UNKNOWN"); refund.setDispatchError(error);
+        if(accepted && result.thirdRefundNo()!=null)refund.setThirdRefundNo(result.thirdRefundNo());
     }
 
     /**
@@ -332,11 +370,8 @@ public class RefundService {
             body.put("amountFen", refund.getAmount());
             body.put("failReason", failReason == null ? "归集失败（易宝未返回原因）" : failReason);
             body.put("receivers", java.util.List.of());
-            serverInternalRestClient.post()
-                    .uri("/internal/yeepay/refund/collect-failure")
-                    .body(body)
-                    .retrieve()
-                    .body(java.util.Map.class);
+            Map<String,Object> response=SignedFundsClient.post(serverInternalRestClient,callbackSecret,"/internal/yeepay/refund/collect-failure",body);
+            if(!Boolean.TRUE.equals(response.get("ok")))throw new IllegalStateException("归集失败垫付对账尚未确认");
             log.warn("退款归集失败已入对账池 refundNo={} amount={} orderNo={} reason={}",
                     refund.getRefundNo(), refund.getAmount(), refund.getOrderNo(), failReason);
         } catch (Exception e) {
@@ -381,20 +416,98 @@ public class RefundService {
             throw new BusinessException(ResultCode.BAD_REQUEST, "退款单与原订单不匹配");
         }
         if (STATUS_SUCCESS.equals(refund.getStatus())) return repairAfterSaleOrderProjection(refund);
-        if (!STATUS_REFUNDING.equals(refund.getStatus())) return false;
         Payment payment = paidPayment(orderNo);
-        if (payment != null && PaymentService.isStoredValueChannel(payment.getChannel())) return false;
-        String status = gatewayResolver.forPayment(payment).queryRefund(orderNo, refundNo);
+        if(payment==null)return false;
+        if (payment != null && PaymentService.isStoredValueChannel(payment.getChannel())) {
+            if(!STATUS_REFUNDING.equals(refund.getStatus()))return false;
+            if(refundMapper.countArchivedConflicts(orderNo)>0)return false;
+            Order order=orderMapper.selectById(refund.getOrderId());
+            if(order==null)throw new BusinessException(ResultCode.NOT_FOUND,"原订单不存在");
+            // 整单保持原业务号；多次部分售后按售后单区分，重试仍复用同一个业务号。
+            String businessNo="REFUND:"+refund.getOrderNo()+(refund.getAfterSaleId()==null?"":":AS:"+refund.getAfterSaleId());
+            storedValueBalancePort.refund(order.getUserId(),refund.getAmount(),businessNo,order.getStoreSubjectId());
+            return markSuccess(refund);
+        }
+        if(!STATUS_REFUNDING.equals(refund.getStatus()) && !STATUS_FAILED.equals(refund.getStatus()))return false;
+        PaymentGateway gateway=gatewayResolver.forPayment(payment);
+        Long original=refund.getOriginalAmount()==null?payment.getAmount():refund.getOriginalAmount();
+        if(original==null || original<refund.getAmount() || (payment.getAmount()!=null && !original.equals(payment.getAmount())))return false;
+        String status = gateway.queryRefundVerifiedAmounts(orderNo,refundNo,refund.getAmount(),original);
         if (status == null) {
+            return false;
+        }
+        boolean failed="CLOSED".equalsIgnoreCase(status) || ("YEEPAY".equalsIgnoreCase(payment.getChannel()) && List.of("FAIL","FAILED").contains(status.toUpperCase(java.util.Locale.ROOT)));
+        if(STATUS_FAILED.equals(refund.getStatus())){
+            // 迁移前的本地 FAILED 不代表渠道已确定失败；原号查证后才允许新号重试。
+            if(failed)refundMapper.update(null,new LambdaUpdateWrapper<Refund>().eq(Refund::getId,refund.getId())
+                    .eq(Refund::getStatus,STATUS_FAILED).set(Refund::getDispatchState,"VERIFIED_FAILED"));
+            else if("SUCCESS".equalsIgnoreCase(status))refundMapper.update(null,new LambdaUpdateWrapper<Refund>().eq(Refund::getId,refund.getId())
+                    .eq(Refund::getStatus,STATUS_FAILED).set(Refund::getDispatchError,"历史失败退款渠道已确认成功，需核对原退款及库存台账"));
             return false;
         }
         if ("SUCCESS".equals(status)) {
             return markSuccess(refund);
         }
-        if ("CLOSED".equals(status) || "ABNORMAL".equals(status)) {
-            return markFailed(refund, "微信退款状态：" + status);
+        if (failed) {
+            return markFailed(refund, "原渠道退款状态：" + status);
+        }
+        // 微信官方支持明确不存在后原号原参数重放；历史及其他未知渠道继续查证，不重新申请。
+        if("NOT_FOUND".equals(status) && "WXPAY".equalsIgnoreCase(payment.getChannel()) && "UNKNOWN".equals(refund.getDispatchState())
+                && refund.getDispatchStartedAt()!=null && refund.getDispatchStartedAt().isBefore(LocalDateTime.now().minusMinutes(2))){
+            refundMapper.update(null,new LambdaUpdateWrapper<Refund>().eq(Refund::getId,refund.getId())
+                    .eq(Refund::getRefundNo,refundNo).eq(Refund::getStatus,STATUS_REFUNDING)
+                    .eq(Refund::getDispatchState,"UNKNOWN").set(Refund::getDispatchState,"READY").set(Refund::getDispatchToken,null));
+        }else if(!"NOT_FOUND".equalsIgnoreCase(status)){
+            refundMapper.update(null,new LambdaUpdateWrapper<Refund>().eq(Refund::getId,refund.getId())
+                    .eq(Refund::getStatus,STATUS_REFUNDING).set(Refund::getDispatchState,"ACCEPTED").set(Refund::getDispatchToken,null)
+                    .set(Refund::getDispatchError,"ABNORMAL".equalsIgnoreCase(status)?"渠道退款异常，需原号核证；禁止换号重复退款":null));
         }
         return false;
+    }
+
+    /** 通知仅唤醒原支付通道查证，未证实金额及原订单身份时不推进终态。 */
+    @Transactional(rollbackFor=Exception.class,isolation=Isolation.READ_COMMITTED)
+    public void reconcileRefundNotification(String orderNo,String refundNo,String channel) {
+        Refund live=refundMapper.selectOne(new LambdaQueryWrapper<Refund>().eq(Refund::getRefundNo,refundNo));
+        if(live==null){
+            // 只有明确失败的旧号才会归档；迟到通知必须查询旧号自身，绝不能关联至新申请。
+            Map<String,Object> history=refundMapper.archivedAttempt(refundNo);
+            if(history==null || !orderNo.equals(history.get("order_no")) || !channel.equalsIgnoreCase(String.valueOf(history.get("channel"))))
+                throw new BusinessException(ResultCode.BAD_REQUEST,"旧退款通知与原请求记录不一致");
+            checkArchivedAttempt(refundNo,history);
+            return;
+        }
+        Refund refund=lockRefund(refundNo);
+        Payment payment=paidPayment(refund.getOrderNo());
+        if(!refund.getOrderNo().equals(orderNo) || payment==null || !channel.equalsIgnoreCase(payment.getChannel()))
+            throw new BusinessException(ResultCode.BAD_REQUEST,"退款通知与原订单或支付通道不一致");
+        syncRefundStatus(orderNo,refundNo);
+    }
+
+    /** 已归档的原号只查证，不执行退款、不接到新号；漏通知也能低频复核。 */
+    @Transactional(rollbackFor=Exception.class,isolation=Isolation.READ_COMMITTED)
+    public void recheckArchivedAttempt(String refundNo) {
+        Map<String,Object> history=refundMapper.archivedAttempt(refundNo);
+        if(history!=null)checkArchivedAttempt(refundNo,history);
+    }
+
+    private void checkArchivedAttempt(String refundNo,Map<String,Object> history) {
+        String orderNo=(String)history.get("order_no"), channel=(String)history.get("channel");
+        orderService.lockForUpdate(orderNo);
+        String verified=null;
+        try {
+            PaymentGateway historical=gatewayResolver.forChannel(channel);
+            Object merchant=history.get("payer_merchant_no");
+            if(merchant==null || !merchant.equals(historical.fundMerchantNo())){
+                log.warn("已归档退款原商户待核证 refundNo={}",refundNo);
+            } else {
+                verified=historical.queryRefundVerifiedAmounts(orderNo,refundNo,((Number)history.get("amount")).longValue(),((Number)history.get("original_amount")).longValue());
+            }
+        } catch(RuntimeException failure) {
+            log.warn("已归档退款渠道待核证 refundNo={}",refundNo);
+        }
+        if("SUCCESS".equalsIgnoreCase(verified))refundMapper.markArchivedConflict(refundNo);
+        refundMapper.touchArchivedAttempt(refundNo);
     }
     /**
      * 按退款单号主动查询三方退款状态并推进本地状态（后台运维手动触发）。
@@ -402,14 +515,13 @@ public class RefundService {
      * <p>先按退款单号定位退款单，再调 {@link #syncRefundStatus} 查询并推进。
      * 返回查询后的最新状态与是否真正推进，便于运维确认结果。
      */
-    @Transactional(rollbackFor = Exception.class)
     public RefundSyncResult syncRefundStatusByRefundNo(String refundNo) {
         Refund refund = refundMapper.selectOne(new LambdaQueryWrapper<Refund>()
                 .eq(Refund::getRefundNo, refundNo));
         if (refund == null) {
             throw new BusinessException(ResultCode.NOT_FOUND, "退款单不存在：" + refundNo);
         }
-        boolean advanced = syncRefundStatus(refund.getOrderNo(), refund.getRefundNo());
+        boolean advanced = processPendingRefund(refund.getOrderNo(), refund.getRefundNo());
         Refund latest = refundMapper.selectById(refund.getId());
         return new RefundSyncResult(
                 refund.getRefundNo(),
@@ -436,6 +548,12 @@ public class RefundService {
         if (!STATUS_FAILED.equals(refund.getStatus())) {
             throw new BusinessException(ResultCode.BAD_REQUEST, "仅退款失败的单据可重新退款");
         }
+        Payment originalPayment=paidPayment(order.getOrderNo());
+        if(originalPayment!=null && !PaymentService.isStoredValueChannel(originalPayment.getChannel())
+                && !"MOCK".equalsIgnoreCase(originalPayment.getChannel()) && !"VERIFIED_FAILED".equals(refund.getDispatchState())) {
+            throw new BusinessException(ResultCode.BAD_REQUEST,"原渠道退款终态未核实，请先查原号");
+        }
+        if(refundMapper.countArchivedConflicts(refund.getOrderNo())>0)throw new BusinessException(ResultCode.BAD_REQUEST,"历史退款渠道证据冲突，暂停重试");
         List<Refund> occupiedRefunds = refund.getAfterSaleId() == null ? List.of()
                 : refundMapper.selectList(new LambdaQueryWrapper<Refund>()
                         .eq(Refund::getOrderId, order.getId())
@@ -452,6 +570,10 @@ public class RefundService {
             }
             validateAfterSaleRetry(order, refund, afterSale, occupiedRefunds);
             SettlementQueryPort.SettlementStatus settlement = settlementQueryPort.query(order.getId());
+            if(OrderService.STATUS_COMPLETED.equals(order.getStatus()) && order.getPromotionSettlementPaid()==null && refund.getOriginalAmount()!=null
+                    && refund.getAmount()<refund.getOriginalAmount() && (settlement==null || !settlement.isHasSettlement())) {
+                throw new BusinessException(ResultCode.BAD_REQUEST,"原已完成商城订单的分账快照尚未落地");
+            }
             if (settlement != null && settlement.isLegacyInvestorShare()
                     && refund.getOriginalAmount() != null && refund.getAmount() < refund.getOriginalAmount()) {
                 throw new BusinessException(ResultCode.BAD_REQUEST,
@@ -462,6 +584,9 @@ public class RefundService {
         }
 
         // 只有原FAILED记录的抢占者可以生成新通道退款；并发请求失败即回滚。
+        if(originalPayment!=null && !PaymentService.isStoredValueChannel(originalPayment.getChannel()) && !"MOCK".equalsIgnoreCase(originalPayment.getChannel())
+                && refundMapper.archiveVerifiedAttempt(refund.getId(),refund.getRefundNo(),originalPayment.getChannel(),originalPayment.getFundMerchantNo())!=1)
+            throw new IllegalStateException("原失败退款请求未能归档");
         String nextRefundNo = nextNo();
         LocalDateTime applyTime = LocalDateTime.now();
         int claimed = refundMapper.update(null, new LambdaUpdateWrapper<Refund>()
@@ -471,7 +596,9 @@ public class RefundService {
                 .set(Refund::getRefundNo, nextRefundNo)
                 .set(Refund::getStatus, STATUS_REFUNDING)
                 .set(Refund::getApplyTime, applyTime)
-                .set(Refund::getThirdRefundNo, null));
+                .set(Refund::getThirdRefundNo, null).set(Refund::getDispatchState,"READY")
+                .set(Refund::getDispatchToken,null).set(Refund::getDispatchStartedAt,null).set(Refund::getDispatchAttemptCount,0)
+                .set(Refund::getDispatchDetailJson,null).set(Refund::getDispatchError,null));
         if (claimed != 1) {
             throw new BusinessException(ResultCode.BAD_REQUEST, "退款已在处理中，请勿重复重试");
         }
@@ -480,6 +607,8 @@ public class RefundService {
         refund.setStatus(STATUS_REFUNDING);
         refund.setApplyTime(applyTime);
         refund.setThirdRefundNo(null);
+        refund.setDispatchState("READY"); refund.setDispatchToken(null); refund.setDispatchStartedAt(null);
+        refund.setDispatchAttemptCount(0); refund.setDispatchDetailJson(null); refund.setDispatchError(null);
 
         if (afterSale != null) {
             MallAfterSale patch = new MallAfterSale();
@@ -490,7 +619,7 @@ public class RefundService {
         }
         orderService.markRefundPending(order);
 
-        applyToGateway(refund);
+        prepareRefundIntent(refund);
         scheduleQuickRecheck(refund);
         return orderService.toDTO(order, loadItems(order.getId()));
     }
@@ -598,7 +727,7 @@ public class RefundService {
             return;
         }
         if (!STATUS_REFUNDING.equals(refund.getStatus())) {
-            // 储值同步退款等场景已直接成功，无需再查
+            // 已经持久化终态时无需再查。
             return;
         }
         Runnable schedule = () -> java.util.concurrent.CompletableFuture.runAsync(() -> {
@@ -609,7 +738,7 @@ public class RefundService {
                 return;
             }
             try {
-                self.getObject().syncRefundStatus(refund.getOrderNo(), refund.getRefundNo());
+                self.getObject().processPendingRefund(refund.getOrderNo(), refund.getRefundNo());
             } catch (Exception e) {
                 // 主动查询失败不是异常路径：定时兜底会继续重试
                 log.warn("退款受理后即时重查失败 refundNo={} err={}", refund.getRefundNo(), e.getMessage());
@@ -663,8 +792,9 @@ public class RefundService {
             } else {
                 orderService.markRefunded(order);
             }
-            SettlementQueryPort.SettlementStatus settlementStatus = settlementQueryPort.query(order.getId());
-            if (settlementStatus.isHasSettlement()) {
+            boolean promotionReceipt = order.getPromotionSettlementPaid() != null;
+            SettlementQueryPort.SettlementStatus settlementStatus = promotionReceipt ? null : settlementQueryPort.query(order.getId());
+            if (promotionReceipt || settlementStatus != null && settlementStatus.isHasSettlement()) {
                 OrderRefundedEvent event = new OrderRefundedEvent();
                 event.setOrderId(order.getId());
                 event.setOrderNo(order.getOrderNo());
@@ -672,8 +802,8 @@ public class RefundService {
                 event.setRefundNo(refund.getRefundNo());
                 event.setRefundRatio(refundRatio(refund));
                 if (afterSale != null && refund.getAmount() != null && refund.getOriginalAmount() != null
-                        && refund.getAmount() < refund.getOriginalAmount()
-                        && !settlementStatus.isLegacyInvestorShare()) {
+                        && (refund.getAmount() < refund.getOriginalAmount() || order.getPromotionSnapshot() != null)
+                        && (promotionReceipt || !settlementStatus.isLegacyInvestorShare())) {
                     fillMallRefundShares(event, order, afterSale, refund);
                 }
                 outboxService.enqueue(
@@ -765,6 +895,10 @@ public class RefundService {
 
     private void fillMallRefundShares(OrderRefundedEvent event, Order order,
                                       MallAfterSale afterSale, Refund refund) {
+        if (order.getPromotionSnapshot() != null) {
+            fillPromotionRefundShares(event, order, afterSale, refund);
+            return;
+        }
         Map<Long, Integer> returned = quantities(afterSale);
         Map<Long, Long> subjects = new LinkedHashMap<>();
         long supplierOriginal = 0L;
@@ -774,8 +908,10 @@ public class RefundService {
         long leaderRefund = 0L;
         long commissionRefund = 0L;
         long refundCheck = 0L;
-        for (OrderItem item : loadItems(order.getId())) {
-            int originalQty = item.getQuantity() == null ? 0 : item.getQuantity();
+        List<OrderItem> items=loadItems(order.getId());
+        Map<Long,Integer> included=settlementIncludedQuantities(order,items);
+        for (OrderItem item : items) {
+            int originalQty = (item.getQuantity()==null?0:item.getQuantity())-included.getOrDefault(item.getId(),0);
             int refundQty = returned.containsKey(item.getId()) ? returned.remove(item.getId()) : 0;
             if (refundQty < 0 || refundQty > originalQty) {
                 throw new IllegalStateException("退货数量与订单快照不一致 itemId=" + item.getId());
@@ -806,7 +942,7 @@ public class RefundService {
             }
             subjects.merge(order.getLeaderSubjectId(), leaderRefund, Long::sum);
         }
-        long platformOriginal = order.getPaidAmount() - supplierOriginal - leaderOriginal;
+        long platformOriginal = (order.getFundingSettlementPaid()==null?order.getPaidAmount():order.getFundingSettlementPaid()) - supplierOriginal - leaderOriginal;
         long platformRefund = refund.getAmount() - supplierRefund - leaderRefund;
         if (platformOriginal < 0L) commissionRefund = 0L;
         long bookedCommissionOriginal = platformOriginal < 0L ? 0L : commissionOriginal;
@@ -815,6 +951,137 @@ public class RefundService {
         event.setPlatformBonusRefund(platformRefund - commissionRefund);
         event.setPlatformCommissionOriginal(bookedCommissionOriginal);
         event.setPlatformBonusOriginal(platformOriginal - bookedCommissionOriginal);
+    }
+
+    /** 完成前已入净额快照的售后按冻结退款号扣减原数量，不使用可能复用的退款记录 ID。 */
+    private Map<Long,Integer> settlementIncludedQuantities(Order order,List<OrderItem> items){
+        Map<Long,Integer> included=new LinkedHashMap<>();
+        if(order.getFundingSettlementPaid()==null)return included;
+        long total=0;
+        for(Refund previous:refundMapper.selectList(new LambdaQueryWrapper<Refund>().eq(Refund::getOrderId,order.getId())
+                .eq(Refund::getStatus,STATUS_SUCCESS))) {
+            if(orderMapper.isSettlementIncludedRefund(order.getId(),previous.getRefundNo())==0)continue;
+            MallAfterSale sale=previous.getAfterSaleId()==null?null:afterSaleMapper.selectById(previous.getAfterSaleId());
+            validateProjectionAfterSale(order,previous,sale);
+            if(!STATUS_SUCCESS.equals(sale.getStatus()))throw new IllegalStateException("完成前已冻结退款售后状态不一致");
+            var quantities=quantities(sale);
+            long amount=0;
+            for(OrderItem item:items){
+                Integer count=quantities.remove(item.getId());
+                if(count==null)continue;
+                int next=Math.addExact(included.getOrDefault(item.getId(),0),count);
+                if(item.getQuantity()==null || next>item.getQuantity() || item.getUnitPrice()==null)
+                    throw new IllegalStateException("完成前已退款商品数量或金额无效");
+                included.put(item.getId(),next);
+                amount=Math.addExact(amount,Math.multiplyExact(item.getUnitPrice(),(long)count));
+            }
+            if(!quantities.isEmpty() || previous.getAmount()==null || amount!=previous.getAmount())
+                throw new IllegalStateException("完成前退款业务号金额与被冻结商品数量不一致");
+            total=Math.addExact(total,amount);
+        }
+        if(order.getPaidAmount()==null || total!=Math.subtractExact(order.getPaidAmount(),order.getFundingSettlementPaid()))
+            throw new IllegalStateException("已完成退款与原净额结算快照不一致");
+        return included;
+    }
+
+    private void fillPromotionRefundShares(OrderRefundedEvent event, Order order, MallAfterSale afterSale, Refund refund) {
+        MallPromotionSnapshot snapshot;
+        try {
+            snapshot = JSON.readValue(order.getPromotionSnapshot(), MallPromotionSnapshot.class);
+        } catch (Exception e) {
+            throw new IllegalStateException("商城归属快照无效", e);
+        }
+        List<OrderItem> items = loadItems(order.getId());
+        long originalPaid = order.getPromotionSettlementPaid() == null ? order.getPaidAmount() : order.getPromotionSettlementPaid();
+        long originalCost = order.getPromotionSettlementCost() == null ? items.stream().mapToLong(i -> i.getCostPrice() * i.getQuantity()).sum() : order.getPromotionSettlementCost();
+        long originalCommission = order.getPromotionCommission() == null ? 0L : order.getPromotionCommission();
+        long originalRegion = order.getPromotionRegionReward() == null ? 0L : order.getPromotionRegionReward();
+        long priorPaid = originalPaid;
+        long priorCost = originalCost;
+        long priorCommission = originalCommission;
+        long priorRegion = originalRegion;
+        Map<String, JsonNode> priorEvents = null;
+        for (Refund previous : refundMapper.selectList(new LambdaQueryWrapper<Refund>()
+                .eq(Refund::getOrderId, order.getId()).eq(Refund::getStatus, STATUS_SUCCESS)
+                .last("for update"))) {
+            if (java.util.Objects.equals(previous.getRefundNo(), refund.getRefundNo())) continue;
+            if(order.getFundingSettlementPaid()!=null){
+                if(orderMapper.isSettlementIncludedRefund(order.getId(),previous.getRefundNo())>0)continue;
+            }else if (order.getPromotionSettlementRefundMaxId() != null && previous.getId() <= order.getPromotionSettlementRefundMaxId()) continue;
+            if (previous.getAfterSaleId() == null) throw new IllegalStateException("商城整单已退款");
+            MallAfterSale previousSale = afterSaleMapper.selectById(previous.getAfterSaleId());
+            Map<Long, Long> costs = promotionReturnCosts(items, previousSale, previous.getAmount());
+            priorPaid -= previous.getAmount();
+            priorCost -= costs.values().stream().mapToLong(Long::longValue).sum();
+            // 失败售后重试会复用退款 ID；同一秒的成功时间也无法可靠复原实际顺序。
+            // 与退款成功事务一起持久化的原出站事件是实际分佣冲正金额的凭证。
+            if (priorEvents == null) priorEvents = promotionRefundEvents(order);
+            JsonNode previousEvent = priorEvents.get(previous.getRefundNo());
+            if (previousEvent == null || !order.getOrderNo().equals(previousEvent.path("orderNo").asText())
+                    || previousEvent.path("orderId").asLong(-1) != order.getId()
+                    || previousEvent.path("refundAmount").asLong(-1) != previous.getAmount()) {
+                throw new IllegalStateException("原退款冲正事件缺失或与退款单不一致 refundNo=" + previous.getRefundNo());
+            }
+            long previousCommission = previousEvent.path("promotionCommissionRefund").asLong(-1);
+            long previousRegion = previousEvent.path("promotionRegionRefund").asLong(-1);
+            if (previousCommission < 0 || previousCommission > priorCommission || previousRegion < 0 || previousRegion > priorRegion) {
+                throw new IllegalStateException("原退款分佣冲正金额不一致 refundNo=" + previous.getRefundNo());
+            }
+            priorCommission -= previousCommission;
+            priorRegion -= previousRegion;
+        }
+        Map<Long, Long> costs = promotionReturnCosts(items, afterSale, refund.getAmount());
+        long returnedCost = costs.values().stream().mapToLong(Long::longValue).sum();
+        MallPromotionMath.Allocation target = MallPromotionMath.remaining(originalPaid, originalCommission,
+                originalRegion, priorPaid - refund.getAmount(), priorCost - returnedCost, snapshot.platformMinBps());
+        long commissionRefund = priorCommission - Math.min(priorCommission, target.commission());
+        long regionRefund = priorRegion - Math.min(priorRegion, target.region());
+        if (commissionRefund + regionRefund > 0L) {
+            costs.merge(snapshot.ownerSubjectId(), commissionRefund + regionRefund, Math::addExact);
+        }
+        event.setSubjectRefundAmounts(costs);
+        event.setPlatformCommissionOriginal(0L);
+        event.setPlatformCommissionRefund(0L);
+        event.setPlatformBonusOriginal(originalPaid - originalCost - originalCommission - originalRegion);
+        event.setPlatformBonusRefund(refund.getAmount() - returnedCost - commissionRefund - regionRefund);
+        event.setPromotionCommissionRefund(commissionRefund);
+        event.setPromotionRegionRefund(regionRefund);
+    }
+
+    private Map<String, JsonNode> promotionRefundEvents(Order order) {
+        Map<String, JsonNode> events = new LinkedHashMap<>();
+        for (String payload : refundMapper.refundEventPayloads(order.getOrderNo(), MqConstants.FINANCE_REVERSE_ROUTING_KEY)) {
+            JsonNode event;
+            try {
+                event = JSON.readTree(payload);
+            } catch (Exception e) {
+                throw new IllegalStateException("原退款冲正出站事件无法解析", e);
+            }
+            String refundNo = event.path("refundNo").asText("");
+            if (refundNo.isBlank()) throw new IllegalStateException("原退款冲正出站事件缺少退款号");
+            JsonNode existing = events.putIfAbsent(refundNo, event);
+            if (existing != null && !existing.equals(event)) {
+                throw new IllegalStateException("同一退款单存在冲突的原出站事件 refundNo=" + refundNo);
+            }
+        }
+        return events;
+    }
+
+    private Map<Long, Long> promotionReturnCosts(List<OrderItem> items, MallAfterSale sale, long refundAmount) {
+        Map<Long, Integer> returned = quantities(sale);
+        Map<Long, Long> costs = new LinkedHashMap<>();
+        long amount = 0L;
+        for (OrderItem item : items) {
+            Integer qty = returned.remove(item.getId());
+            if (qty == null) continue;
+            if (qty <= 0 || qty > item.getQuantity() || item.getSupplierSubjectId() == null) {
+                throw new IllegalStateException("退款商品快照不完整");
+            }
+            costs.merge(item.getSupplierSubjectId(), item.getCostPrice() * qty, Math::addExact);
+            amount += item.getUnitPrice() * qty;
+        }
+        if (!returned.isEmpty() || amount != refundAmount) throw new IllegalStateException("退款商品金额不一致");
+        return costs;
     }
 
     private int refundRatio(Refund refund) {
@@ -857,7 +1124,8 @@ public class RefundService {
                 .eq(Refund::getId, refund.getId())
                 .eq(Refund::getRefundNo, refund.getRefundNo())
                 .eq(Refund::getStatus, STATUS_REFUNDING)
-                .set(Refund::getStatus, status);
+                .set(Refund::getStatus, status).set(Refund::getDispatchToken,null)
+                .set(Refund::getDispatchState,STATUS_SUCCESS.equals(status)?"TERMINAL":"VERIFIED_FAILED");
         if (STATUS_SUCCESS.equals(status)) update.set(Refund::getCompleteTime, LocalDateTime.now());
         if (failReason != null && !failReason.isBlank()) {
             update.set(Refund::getReason, failReason.substring(0, Math.min(failReason.length(), 255)));
@@ -874,47 +1142,56 @@ public class RefundService {
      * 的分账进度与 {@code yeepay_divide_detail_no}，属 finance 域数据。
      * trade-service 不持有这些表，通过内部接口索取可避免反向依赖。
      *
-     * <p><b>失败不阻断退款</b>：拿不到归集明细时退款仍会发起（走平台账户），
-     * 由 server 侧的对账异常记录垫付金额供运营追偿。
-     * 阻断退款会让用户受损，优先级更高。
+     * <p>原分账证明未核实则保留退款意图等待归集凭证，不自动从平台垫付。
      */
     @SuppressWarnings("unchecked")
     private java.util.List<java.util.Map<String, Object>> loadDivideBackDetail(
-            String orderNo, com.wuling.trade.entity.Refund refund) {
+            String orderNo, com.wuling.trade.entity.Refund refund,String merchantNo) {
         try {
             org.springframework.web.client.RestClient client = serverInternalRestClient;
             if (client == null) {
-                return null;
+                throw new IllegalStateException("退款归集接口不可用");
             }
             java.util.Map<String, Object> body = new java.util.HashMap<>();
             body.put("orderId", refund.getOrderId());
             body.put("refundAmountFen", refund.getAmount());
             body.put("refundRatio", null);
-            java.util.Map<String, Object> response = client.post()
-                    .uri("/internal/yeepay/refund/divide-back-detail")
-                    .body(body)
-                    .retrieve()
-                    .body(java.util.Map.class);
-            if (response == null) {
-                return null;
+            body.put("refundNo", refund.getRefundNo());
+            body.put("merchantNo",merchantNo);
+            if (refund.getAfterSaleId() != null) {
+                Order original = orderMapper.selectById(refund.getOrderId());
+                SettlementQueryPort.SettlementStatus settled=original==null?null:settlementQueryPort.query(original.getId());
+                if (original != null && (original.getPromotionSettlementPaid()!=null || settled!=null && settled.isHasSettlement())) {
+                    OrderRefundedEvent allocation = new OrderRefundedEvent();
+                    fillMallRefundShares(allocation, original, afterSaleMapper.selectById(refund.getAfterSaleId()), refund);
+                    Map<String,Long> subjectAmounts=new LinkedHashMap<>();
+                    allocation.getSubjectRefundAmounts().forEach((subject,amount)->subjectAmounts.put(String.valueOf(subject),amount));
+                    body.put("subjectRefundAmounts",subjectAmounts);
+                    body.put("platformRefundAmount",Math.addExact(allocation.getPlatformCommissionRefund(),allocation.getPlatformBonusRefund()));
+                }
             }
+            java.util.Map<String, Object> response = SignedFundsClient.post(client,callbackSecret,"/internal/yeepay/refund/divide-back-detail",body);
+            if(response==null || !Boolean.TRUE.equals(response.get("verified")))throw new IllegalStateException("原渠道退款归集明细未核实");
             Object detail = response.get("detail");
-            if (detail instanceof java.util.List<?> list && !list.isEmpty()) {
+            if (detail instanceof java.util.List<?> list) {
                 return (java.util.List<java.util.Map<String, Object>>) list;
             }
-            return null;
+            throw new IllegalStateException("退款归集响应格式不完整");
         } catch (Exception e) {
-            log.warn("获取退款归集明细失败，退款将走平台账户 orderNo={} err={}",
+            log.warn("获取退款归集明细失败，保留退款中 orderNo={} err={}",
                     orderNo, e.getMessage());
-            return null;
+            throw new IllegalStateException("原退款归集资金待核证",e);
         }
     }
 
-    private Payment paidPayment(String orderNo) {        return paymentMapper.selectOne(new LambdaQueryWrapper<Payment>()
-                .eq(Payment::getOrderNo, orderNo)
-                .eq(Payment::getStandardStatus, "PAID")
-                .and(query -> query.eq(Payment::getBizType, Payment.BIZ_ORDER).or().isNull(Payment::getBizType))
-                .orderByDesc(Payment::getId).last("limit 1"));
+    private Payment paidPayment(String orderNo) {
+        try {
+            return paymentMapper.selectOne(new LambdaQueryWrapper<Payment>().eq(Payment::getOrderNo,orderNo)
+                    .in(Payment::getStandardStatus,"PAID","REFUNDING","REFUNDED")
+                    .and(query->query.eq(Payment::getBizType,Payment.BIZ_ORDER).or().isNull(Payment::getBizType)).last("for update"));
+        } catch(org.apache.ibatis.exceptions.TooManyResultsException ambiguous){
+            throw new BusinessException(ResultCode.BAD_REQUEST,"原订单有多笔已支付记录，待原交易资金核证");
+        }
     }
 
     void markFailedForTest(Refund refund, String failReason) {
@@ -933,6 +1210,14 @@ public class RefundService {
         if ("PENDING".equalsIgnoreCase(order.getRefundStatus())) {
             throw new BusinessException(ResultCode.BAD_REQUEST, "订单退款处理中，请勿重复申请");
         }
+    }
+
+    private void assertNoUnverifiedFailedRefund(String orderNo) {
+        if(refundMapper.countArchivedConflicts(orderNo)>0)throw new BusinessException(ResultCode.BAD_REQUEST,"历史退款渠道证据冲突，暂停新增退款");
+        List<Refund> failed=refundMapper.selectList(new LambdaQueryWrapper<Refund>().eq(Refund::getOrderNo,orderNo)
+                .eq(Refund::getStatus,STATUS_FAILED).last("for update"));
+        if(failed!=null && failed.stream().anyMatch(r->STATUS_FAILED.equals(r.getStatus()) && !"VERIFIED_FAILED".equals(r.getDispatchState())))
+            throw new BusinessException(ResultCode.BAD_REQUEST,"历史失败退款尚未核实渠道终态，请先查原退款号");
     }
     private List<OrderItem> loadItems(Long orderId) {
         return orderItemMapper.selectList(new LambdaQueryWrapper<OrderItem>()

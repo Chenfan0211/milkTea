@@ -299,6 +299,17 @@ class LedgerServiceTest {
     }
 
     @Test
+    void legacySettlementTaskUsesFreshLockedRecordAndSkipsRefundedPending() {
+        SettlementRecord selected=settlementRecord(820L,210L,9400L,600L,LedgerService.SETTLE_PENDING);
+        SettlementRecord canceled=settlementRecord(820L,210L,9400L,600L,LedgerService.SETTLE_CANCELED);
+        when(settlementRecordMapper.selectList(any())).thenReturn(List.of(selected));
+        when(settlementRecordMapper.selectByIdForUpdate(820L)).thenReturn(canceled);
+        assertEquals(0,ledgerService.settleDue(LocalDate.now()));
+        verify(fundFlowMapper,never()).insert(any(FundFlow.class));
+        verify(settlementRecordMapper,never()).updateById(any(SettlementRecord.class));
+    }
+
+    @Test
     void reverseSettledOrderDeductsAvailableBalanceAndWritesNegativeRefundFlow() {
         String orderNo = "ORDER-REFUND-1";
         String refundNo = "REFUND-1";
@@ -765,6 +776,32 @@ class LedgerServiceTest {
                 "团长应有一条 200 分结算记录");
         assertTrue(records.stream().noneMatch(r -> r.getSubjectId() == 2L),
                 "门店、渠道和投资人都不应有商城订单结算记录");
+    }
+
+    @Test
+    void promotionMallSplitCreditsOnePersonalAccountWithSeparateIncomeFlows() {
+        SubjectAccount platformAccount=account(21L,1L,"PLATFORM",0L,0L);
+        SubjectAccount promoterAccount=account(23L,9L,"PROMOTER",0L,0L);
+        SubjectAccount supplierAccount=account(24L,3L,"SUPPLIER",0L,0L);
+        when(subjectQueryPort.findFirstByType("PLATFORM")).thenReturn(1L);
+        when(subjectQueryPort.findById(anyLong())).thenAnswer(i->{long id=i.getArgument(0);return subject(id,id==1?"PLATFORM":id==3?"SUPPLIER":"PROMOTER");});
+        when(subjectAccountMapper.selectOne(any())).thenReturn(platformAccount);
+        when(subjectAccountMapper.selectBySubjectIdForUpdate(anyLong())).thenAnswer(i->{long id=i.getArgument(0);return id==1?platformAccount:id==3?supplierAccount:promoterAccount;});
+        doAnswer(i->{((SplitSnapshot)i.getArgument(0)).setId(10L);return 1;}).when(splitSnapshotMapper).insert(any(SplitSnapshot.class));
+        AtomicLong id=new AtomicLong(20);
+        doAnswer(i->{((SettlementRecord)i.getArgument(0)).setId(id.incrementAndGet());return 1;}).when(settlementRecordMapper).insert(any(SettlementRecord.class));
+        var rule=new com.wuling.common.mq.event.MallPromotionSnapshot(91L,9L,2000,300,50,500,1,"PARTNER_COUNTY","AMBASSADOR","AMBASSADOR",10000);
+        SplitSnapshot snapshot=ledgerService.executeSplit(100L,"MO-PROMO",10000L,1,null,null,null,null,null,0L,
+                List.of(new SplitCalculator.LineItem(3L,10000,0L,8000L,1,0L)),true,null,rule,true,LocalDate.of(2026,12,29));
+        assertEquals(1450L,snapshot.getPromotionCommission());
+        assertEquals(50L,snapshot.getPromotionRegionReward());
+        assertEquals(1500L,promoterAccount.getAvailableBalance());
+        assertEquals(500L,platformAccount.getAvailableBalance());
+        assertEquals(8000L,supplierAccount.getAvailableBalance());
+        ArgumentCaptor<FundFlow> flows=ArgumentCaptor.forClass(FundFlow.class);
+        verify(fundFlowMapper,times(4)).insert(flows.capture());
+        assertTrue(flows.getAllValues().stream().anyMatch(f->"PROMOTION_COMMISSION".equals(f.getBizType())&&f.getAmount()==1450L));
+        assertTrue(flows.getAllValues().stream().anyMatch(f->"PROMOTION_REGION".equals(f.getBizType())&&f.getAmount()==50L));
     }
 
     @Test

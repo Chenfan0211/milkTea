@@ -1,4 +1,4 @@
-const mallLeaderShare = require('./mall-leader-share');
+const promotionShare = require('./promotion-share');
 
 const DEFAULT_SHARE_IMAGE = '/assets/images/3x/share-home.jpg';
 const DEFAULT_SHARE_TITLE = '五零时光新中式养生茶饮';
@@ -69,7 +69,8 @@ const PAGE_SHARE_TITLES = {
   'packageRole/role-withdraw-records/role-withdraw-records': '五零时光提现记录',
   'packageRole/role-withdraw-rules/role-withdraw-rules': '五零时光提现规则',
   'packageRole/role-withdraw-detail/role-withdraw-detail': '五零时光提现详情',
-  'pages/share-referral/share-referral': '五零时光分享有礼'
+  'pages/share-referral/share-referral': '五零时光分享有礼',
+  'packagePromotion/pages/promotion/promotion': '五零时光商城推广'
 };
 
 const PRIVATE_PAGES = new Set([
@@ -111,7 +112,8 @@ const PRIVATE_PAGES = new Set([
   'packageRole/role-withdraw-records/role-withdraw-records',
   'packageRole/role-withdraw-rules/role-withdraw-rules',
   'packageRole/role-withdraw-detail/role-withdraw-detail',
-  'pages/share-referral/share-referral'
+  'pages/share-referral/share-referral',
+  'packagePromotion/pages/promotion/promotion'
 ]);
 
 const SAFE_SHARE_PARAMS = {
@@ -159,12 +161,8 @@ function appendShareAttribution(query, route, config) {
   if (config.inviteReferrer) {
     params.push(`${REFERRER_PARAM}=${encodeURIComponent(String(config.inviteReferrer))}`);
   }
-  if (mallLeaderShare.isMallShareRoute(route)) {
-    if (config.leaderUserId) {
-      params.push(`${mallLeaderShare.LEADER_PARAM}=${encodeURIComponent(String(config.leaderUserId))}`);
-    } else if (config.shareUserId) {
-      params.push(`${mallLeaderShare.SHARE_USER_PARAM}=${encodeURIComponent(String(config.shareUserId))}`);
-    }
+  if (config.inviteCode) {
+    params.push(`inviteCode=${encodeURIComponent(String(config.inviteCode))}`);
   }
   return params.join('&');
 }
@@ -199,7 +197,10 @@ function withShare(pageOptions, config = {}) {
 
   pageOptions.onLoad = function onLoad(options = {}) {
     this.__shareOptions__ = options || {};
-    if (config.mall) mallLeaderShare.capture(options);
+    if (config.mall || config.promotion) {
+      promotionShare.capture(options);
+      if (promotionShare.currentUserId()) promotionShare.fetchProfile().catch(() => {});
+    }
     try {
       if (typeof wx !== 'undefined' && wx.showShareMenu) {
         wx.showShareMenu({ menus: ['shareAppMessage', 'shareTimeline'] });
@@ -219,23 +220,20 @@ function withShare(pageOptions, config = {}) {
   function buildPageShare(instance, build) {
     const route = getInstanceRoute(instance);
     const options = instance.__shareOptions__;
-    if (!config.mall) return build(route, options, config);
-
-    const create = attribution => {
-      const userId = mallLeaderShare.currentUserId();
-      const confirmed = attribution && attribution.userId === userId;
+    if (!config.mall && !config.promotion) return build(route, options, config);
+    const userId = promotionShare.currentUserId();
+    const create = profile => {
+      const sameUser = userId && userId === promotionShare.currentUserId();
       return build(route, options, {
         ...config,
-        inviteReferrer: userId,
-        leaderUserId: confirmed ? attribution.leaderUserId : '',
-        shareUserId: confirmed ? '' : userId
+        inviteReferrer: sameUser ? userId : '',
+        inviteCode: sameUser && profile ? profile.inviteCode : ''
       });
     };
     return {
-      // 微信超时会使用同步返回值，接收侧可通过分享者 ID 请求服务端解析团长。
-      ...create(null),
-      promise: mallLeaderShare
-        .fetchShareAttribution(mallLeaderShare.currentUserId())
+      ...create(promotionShare.cachedProfile()),
+      promise: promotionShare
+        .fetchProfile()
         .catch(() => null)
         .then(create)
     };

@@ -28,6 +28,8 @@ const loginGuard = require('../../utils/login-guard');
 const auth = require('../../utils/auth');
 const authState = require('../../utils/auth-state');
 const api = require('../../utils/api');
+const promotionShare = require('../../utils/promotion-share');
+const { loadPromotionQr, previewPromotionQr } = require('../../utils/promotion-qr');
 const { getUsableCouponCount, refreshCouponsFromRemote } = require('../../utils/coupons');
 const { pickGiftCardRecords, resolveGiftCardDisplay } = require('../../utils/gift-card');
 
@@ -96,6 +98,10 @@ Page(
       loggedIn: false,
       phoneMasked: '',
       remoteUser: null,
+      promotionProfile: null,
+      promotionQr: '',
+      promotionQrError: '',
+      promotionQrLoading: false,
       vipLevel: initialMeta.currentName,
       nextLevel: initialMeta.nextName,
       progressCurrent: initialMeta.currentGrowth,
@@ -124,6 +130,7 @@ Page(
     },
     onUnload() {
       if (typeof this.unsubscribePoints === 'function') this.unsubscribePoints();
+      this.promotionRequestId = (this.promotionRequestId || 0) + 1;
     },
     /**
      * 重算资产统计卡（时光值 / 储值余额 / 优惠券 / 礼品卡）。
@@ -227,6 +234,7 @@ Page(
         loginFailed: Boolean(app && app.globalData && app.globalData.loginFailed),
         phoneMasked: state.phone ? maskPhone(state.phone) : ''
       });
+      this.refreshPromotion();
       if (state.hasToken) {
         api
           .fetchMe(true)
@@ -278,6 +286,7 @@ Page(
             // 否则卡片停留在 onShow 那一刻的本地旧值 ——
             // 表现为「商城显示 25、我的页仍显示 13」。
             this.refreshAssetStats();
+            if (this.promotionUserId !== promotionShare.currentUserId()) this.refreshPromotion();
             // 广播给其它页面（商城 / 明细等），保证全端余额一致
             notifyPointsChanged(getPoints(), { source: 'profile-refresh' });
           })
@@ -387,7 +396,54 @@ Page(
         progressPercent: meta.progressPercent
       });
     },
-    /** 进入个人资料页：未登录先引导登录（登录后自动续跑） */
+    refreshPromotion() {
+      const userId = promotionShare.currentUserId();
+      const requestId = (this.promotionRequestId || 0) + 1;
+      this.promotionRequestId = requestId;
+      this.promotionUserId = userId;
+      this.setData({
+        promotionProfile: null,
+        promotionQr: '',
+        promotionQrError: '',
+        promotionQrLoading: Boolean(userId)
+      });
+      if (!userId) return Promise.resolve();
+
+      const isCurrent = () => this.promotionRequestId === requestId && promotionShare.currentUserId() === userId;
+      return promotionShare
+        .fetchProfile()
+        .then(promotionProfile => {
+          if (!isCurrent()) return;
+          this.setData({ promotionProfile });
+          return loadPromotionQr(userId, promotionProfile.inviteCode).then(promotionQr => {
+            if (isCurrent()) this.setData({ promotionQr });
+          });
+        })
+        .catch(error => {
+          if (isCurrent()) this.setData({ promotionQrError: (error && error.message) || '推广码加载失败' });
+        })
+        .finally(() => {
+          if (isCurrent()) this.setData({ promotionQrLoading: false });
+        });
+    },
+    handlePromotionQrTap() {
+      const userId = promotionShare.currentUserId();
+      if (!userId) return this.openLogin();
+      if (this.promotionUserId !== userId) return this.refreshPromotion();
+      if (this.data.promotionQr) return previewPromotionQr(this.data.promotionQr);
+      if (!this.data.promotionQrLoading) return this.refreshPromotion();
+    },
+    handlePromotionQrError(event) {
+      if (event.currentTarget.dataset.src !== this.data.promotionQr) return;
+      this.setData({ promotionQr: '', promotionQrError: '推广码图片加载失败' });
+    },
+    /** 进入推广详情：未登录先引导登录（登录后自动续跑） */
+    openPromotion(event) {
+      const tab = (event && event.currentTarget && event.currentTarget.dataset.tab) || 'profile';
+      loginGuard.requireLogin(() => navigate.open(`/packagePromotion/pages/promotion/promotion?tab=${tab}`), {
+        reason: '登录后可查看商城推广'
+      });
+    },
     openProfileData() {
       loginGuard.requireLogin(
         () => {

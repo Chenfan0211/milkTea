@@ -68,4 +68,30 @@ public class StoreOperatorService {
                 Long.class, userId, subjectId);
         return bound != null && bound > 0;
     }
+
+    /**
+     * 只有入驻和结算卡等支付资料入口使用此校验。PROMOTER 依据唯一个人收益主体映射授权，
+     * 不扩展 canOperate 对门店核销、门店设备等经营权限的判断。
+     */
+    public boolean canOperatePaymentSubject(Long userId, Long subjectId) {
+        if (userId == null || subjectId == null) return false;
+        java.util.List<String> roles = jdbcTemplate.queryForList("select upper(subject_type) from biz_subject where id=? and deleted=0",String.class,subjectId);
+        return roles.size() == 1 && canWithdraw(userId,subjectId,roles.get(0));
+    }
+
+    /** 提现须由有效的收款主体所有人或该主体的有效授权人申请。 */
+    public boolean canWithdraw(Long userId, Long subjectId, String role) {
+        if (userId == null || subjectId == null || role == null || !java.util.Set.of(
+                "STORE", "INVESTOR", "CHANNEL", "SUPPLIER", "LEADER", "PROMOTER").contains(role)) return false;
+        Long count = jdbcTemplate.queryForObject("select count(*) from biz_subject s join app_user u on u.id=? "
+                + "where s.id=? and s.deleted=0 and upper(s.status)='ACTIVE' and upper(s.subject_type)=? "
+                + "and u.deleted=0 and u.status=1 and ((?='PROMOTER' and exists "
+                + "(select 1 from promotion_subject p where p.subject_id=s.id and p.user_id=u.id)) or "
+                + "(?<>'PROMOTER' and (s.bound_user_id=u.id or (s.bound_user_id is null and "
+                + "((u.bound_subject_id=s.id and upper(u.business_role)=?) or exists "
+                + "(select 1 from user_role_grant g where g.user_id=u.id and g.subject_id=s.id "
+                + "and upper(g.role_code)=? and upper(g.status)='ACTIVE' and g.deleted=0))))))",
+                Long.class, userId, subjectId, role, role, role, role, role);
+        return count != null && count > 0;
+    }
 }

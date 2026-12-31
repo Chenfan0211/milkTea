@@ -64,8 +64,10 @@ class VerifyServiceStatusTest {
     @Test
     void paidOrderCanBeVerified() {
         Order order = order(OrderService.STATUS_PAID, null);
+        order.setSplitRuleId(1L);order.setSplitRuleSnapshot("{\"ruleId\":1}");
+        var item=new OrderItem();item.setProductId("P1");item.setQuantity(1);item.setSupplierSubjectId(77L);item.setCostPrice(200L);item.setPlatformCommission(30L);item.setSubTotal(1000L);
         when(orderMapper.selectOne(any(Wrapper.class))).thenReturn(order);
-        when(orderItemMapper.selectList(any(Wrapper.class))).thenReturn(List.of());
+        when(orderItemMapper.selectList(any(Wrapper.class))).thenReturn(List.of(item));
 
         VerifyService.VerifyResult result = service.verify(request());
 
@@ -83,6 +85,26 @@ class VerifyServiceStatusTest {
         OrderVerifiedEvent event = (OrderVerifiedEvent) payload.getValue();
         assertEquals(ORDER_NO, event.getOrderNo());
         assertEquals(1000L, event.getPaidAmount());
+    }
+
+    @Test
+    void verificationUsesPurchasedFinancialSnapshotEvenWhenProductNoLongerExists() {
+        var order=order(OrderService.STATUS_PAID,null);
+        order.setSplitRuleId(12L);
+        order.setSplitRuleSnapshot("{\"ruleId\":12,\"storeRatio\":10,\"channelRatio\":20,\"investorRatio\":30}");
+        var item=new OrderItem();item.setProductId("REMOVED-PRODUCT");item.setSupplierSubjectId(77L);
+        item.setCostPrice(103L);item.setPlatformCommission(11L);item.setQuantity(2);item.setSubTotal(1000L);
+        when(orderMapper.selectOne(any(Wrapper.class))).thenReturn(order);
+        when(orderItemMapper.selectList(any(Wrapper.class))).thenReturn(List.of(item));
+        assertTrue(service.verify(request()).isSuccess());
+        ArgumentCaptor<Object> payload=ArgumentCaptor.forClass(Object.class);
+        verify(outboxService).enqueue(eq("ORDER"),eq(ORDER_NO),eq("ORDER_VERIFIED_SPLIT"),eq(MqConstants.FINANCE_SPLIT_ROUTING_KEY),eq(ORDER_NO),payload.capture());
+        var event=(OrderVerifiedEvent)payload.getValue();
+        assertEquals(12L,event.getSplitRuleId());
+        assertEquals(10,event.getSplitRuleSnapshot().getStoreRatio());
+        assertEquals(77L,event.getLines().get(0).getSupplierSubjectId());
+        assertEquals(103L,event.getLines().get(0).getCostPrice());
+        assertEquals(11L,event.getLines().get(0).getPlatformCommission());
     }
 
     @Test

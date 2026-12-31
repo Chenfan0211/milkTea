@@ -1,15 +1,23 @@
 const loginGuard = require('../../utils/login-guard');
+const auth = require('../../utils/auth');
+const {
+  retainWithdrawalAttempt,
+  completeWithdrawalAttempt,
+  parseWithdrawalFen
+} = require('../../utils/withdraw-attempt');
 const { withShare } = require('../../utils/share');
 const { ensureBusinessRole } = require('../../utils/role-page');
 const {
   getCurrentBusinessRole,
+  getCurrentSubjectId,
+  roleTypeOf,
   getWithdrawData,
   submitWithdraw,
   syncWithdrawalsFromRemote,
   syncWithdrawRuleFromRemote,
   syncWorkbenchFromRemote
 } = require('../../utils/roles');
-const { fetchOnboardStatus, fetchSettleCards } = require('../../utils/api');
+const { fetchOnboardStatus, fetchSettleCards, fetchWithdrawalBalances } = require('../../utils/api');
 
 const ROLE_CENTER_URL = '/packageRole/role-center/role-center';
 const RECORDS_URL = '/packageRole/role-withdraw-records/role-withdraw-records';
@@ -18,9 +26,8 @@ const ONBOARD_URL = '/packageRole/merchant-onboard/merchant-onboard';
 const SETTLE_CARD_URL = '/packageRole/settle-card/settle-card';
 
 function parseAmount(value) {
-  const amount = Number(value);
-  if (!Number.isFinite(amount) || amount <= 0) return null;
-  return Math.round(amount * 100) / 100;
+  const fen = parseWithdrawalFen(value);
+  return fen ? fen / 100 : null;
 }
 
 function parseBalance(value) {
@@ -50,6 +57,9 @@ Page(
       hasSettleCard: false,
       payoutReady: false,
       payoutHint: '',
+      channels: [],
+      fundChannel: '',
+      channelBalance: '0.00',
       depositText: '0.00'
     },
     onLoad() {
@@ -58,7 +68,7 @@ Page(
       ensureBusinessRole().then(() => this.syncRole());
     },
     onShow() {
-      if (this.data.ready) this.syncRecords();
+      if (this.data.ready) this.syncRole();
     },
     syncRole() {
       const role = getCurrentBusinessRole();
@@ -69,13 +79,60 @@ Page(
         return;
       }
       // 余额与规则来自后端；拉到后重渲染，失败时保留现有数据
+      const userId = auth.getUserId();
+      const subjectId = getCurrentSubjectId();
       Promise.all([
         syncWorkbenchFromRemote(role.id),
         syncWithdrawalsFromRemote(role.id),
         syncWithdrawRuleFromRemote()
-      ]).then(() => this.applyRoleData(role));
-      this.loadPayoutReadiness(role.id);
+      ]).then(() => {
+        if (auth.getUserId() === userId && getCurrentSubjectId() === subjectId) this.applyRoleData(role);
+      });
+      this.loadChannels();
+      this.loadPayoutReadiness(getCurrentSubjectId());
       this.applyRoleData(role);
+    },
+    loadChannels() {
+      const role = getCurrentBusinessRole();
+      const subjectId = getCurrentSubjectId();
+      if (!role || !subjectId) return;
+      const userId = auth.getUserId();
+      const requestId = (this.channelRequestId || 0) + 1;
+      this.channelRequestId = requestId;
+      const current = () =>
+        this.channelRequestId === requestId && auth.getUserId() === userId && getCurrentSubjectId() === subjectId;
+      fetchWithdrawalBalances(subjectId, roleTypeOf(role.id))
+        .then(channels => {
+          if (!current()) return;
+          const options = (channels || []).map(c => ({
+            ...c,
+            label: { WXPAY: '微信零钱', YEEPAY: '易宝结算卡', MOCK: '模拟渠道' }[c.fundChannel],
+            amountText: formatMoney(c.availableAmount / 100),
+            frozenText: formatMoney((c.frozenAmount || 0) / 100)
+          }));
+          const selected =
+            options.find(c => c.enabled && c.fundChannel === this.data.fundChannel) ||
+            options.find(c => c.enabled && c.availableAmount > 0);
+          this.setData(
+            {
+              channels: options,
+              fundChannel: selected ? selected.fundChannel : '',
+              channelBalance: selected ? selected.amountText : '0.00'
+            },
+            () => this.syncPreview()
+          );
+        })
+        .catch(() => {
+          if (current())
+            this.setData({ channels: [], fundChannel: '', channelBalance: '0.00' }, () => this.syncPreview());
+        });
+    },
+    selectChannel(event) {
+      const selected = this.data.channels.find(c => c.fundChannel === event.currentTarget.dataset.channel && c.enabled);
+      if (!selected) return;
+      this.setData({ fundChannel: selected.fundChannel, channelBalance: selected.amountText, amount: '' }, () =>
+        this.syncPreview()
+      );
     },
     /**
      * 查询易宝提现前置条件。
@@ -85,22 +142,37 @@ Page(
      */
     loadPayoutReadiness(subjectId) {
       if (!subjectId) return;
+      const userId = auth.getUserId();
+      const requestId = (this.readinessRequestId || 0) + 1;
+      this.readinessRequestId = requestId;
       Promise.all([fetchOnboardStatus(subjectId).catch(() => null), fetchSettleCards(subjectId).catch(() => [])]).then(
         ([status, cards]) => {
+          if (
+            this.readinessRequestId !== requestId ||
+            auth.getUserId() !== userId ||
+            getCurrentSubjectId() !== subjectId
+          )
+            return;
           const onboarded = !!(status && status.onboarded);
-          const hasSettleCard = !!(cards && cards.some(item => item.verifyStatus === 'PASS'));
+          const defaultCard = (cards || []).find(item => Number(item.isDefault) === 1);
+          const hasSettleCard = defaultCard
+            ? defaultCard.verifyStatus === 'PASS'
+            : !!(cards && cards.some(item => item.verifyStatus === 'PASS'));
           let hint = '';
           if (!onboarded) {
             hint = '请先完成入驻与协议签署';
           } else if (!hasSettleCard) {
-            hint = '请先绑定结算银行卡';
+            hint = defaultCard ? '请选择已校验的默认结算银行卡' : '请先绑定结算银行卡';
           }
-          this.setData({
-            onboarded,
-            hasSettleCard,
-            payoutReady: onboarded && hasSettleCard,
-            payoutHint: hint
-          });
+          this.setData(
+            {
+              onboarded,
+              hasSettleCard,
+              payoutReady: onboarded && hasSettleCard,
+              payoutHint: hint
+            },
+            () => this.syncPreview()
+          );
         }
       );
     },
@@ -139,34 +211,38 @@ Page(
     },
     syncPreview() {
       const amount = parseAmount(this.data.amount) || 0;
-      const balance = parseBalance(this.data.data ? this.data.data.balance : '');
-      const fee = 0;
+      const balance = Number(this.data.channelBalance);
+
       // 押金来自后端 overview.depositBalance（已由 roles.js 转成元）；
       // 不可提现，仅展示，因此不参与 canSubmit 计算。
       const deposit = (this.data.data && this.data.data.deposit) || '0.00';
       this.setData({
-        arrivalText: formatMoney(Math.max(amount - fee, 0)),
-        feeText: formatMoney(fee),
+        arrivalText: '渠道确认后显示',
+        feeText: '渠道确认后显示',
         depositText: deposit,
         // 提现还要求易宝前置条件就绪，否则后端会拒绝（给出明确指引更好）
-        canSubmit: amount > 0 && amount <= balance && this.data.payoutReady
+        canSubmit:
+          amount > 0 &&
+          amount <= balance &&
+          !!this.data.fundChannel &&
+          (this.data.fundChannel !== 'YEEPAY' || this.data.payoutReady)
       });
     },
     openOnboard() {
-      const role = this.data.role;
-      if (!role) return;
-      wx.navigateTo({ url: `${ONBOARD_URL}?subjectId=${role.id}` });
+      const subjectId = getCurrentSubjectId();
+      if (!subjectId) return;
+      wx.navigateTo({ url: `${ONBOARD_URL}?subjectId=${subjectId}` });
     },
     openSettleCard() {
-      const role = this.data.role;
-      if (!role) return;
-      wx.navigateTo({ url: `${SETTLE_CARD_URL}?subjectId=${role.id}` });
+      const subjectId = getCurrentSubjectId();
+      if (!subjectId) return;
+      wx.navigateTo({ url: `${SETTLE_CARD_URL}?subjectId=${subjectId}` });
     },
     handleAmount(event) {
       this.setData({ amount: event.detail.value }, () => this.syncPreview());
     },
     fillAll() {
-      const balance = parseBalance(this.data.data ? this.data.data.balance : '');
+      const balance = Number(this.data.channelBalance);
       if (!balance) {
         wx.showToast({ title: '当前无可提现余额', icon: 'none' });
         return;
@@ -188,11 +264,28 @@ Page(
       wx.reLaunch({ url: ROLE_CENTER_URL });
     },
     submit() {
-      if (!this.data.payoutReady) {
+      if (!this.data.canSubmit) return;
+      if (this.data.fundChannel === 'YEEPAY' && !this.data.payoutReady) {
         wx.showToast({ title: this.data.payoutHint || '请先完成提现前置准备', icon: 'none' });
         return;
       }
-      loginGuard.requirePhone(() => this.doSubmit(), { reason: '提现需要绑定手机号' });
+      const userId = auth.getUserId();
+      const subjectId = getCurrentSubjectId();
+      const amount = this.data.amount;
+      const channel = this.data.fundChannel;
+      loginGuard.requirePhone(
+        () => {
+          if (
+            auth.getUserId() !== userId ||
+            getCurrentSubjectId() !== subjectId ||
+            amount !== this.data.amount ||
+            channel !== this.data.fundChannel
+          )
+            return;
+          this.doSubmit();
+        },
+        { reason: '提现需要绑定手机号' }
+      );
     },
 
     /**
@@ -206,7 +299,7 @@ Page(
      */
     doSubmit() {
       const amount = parseAmount(this.data.amount);
-      const balance = parseBalance(this.data.data.balance);
+      const balance = Number(this.data.channelBalance);
       if (!amount) {
         wx.showToast({ title: '请输入有效提现金额', icon: 'none' });
         return;
@@ -216,12 +309,22 @@ Page(
         return;
       }
       if (this.submitting) return;
+      const selected = this.data.channels.find(c => c.fundChannel === this.data.fundChannel && c.enabled);
+      if (!selected || (selected.fundChannel === 'YEEPAY' && !this.data.payoutReady)) return;
+      const userId = auth.getUserId();
+      const channel = this.data.fundChannel;
+      const subject = getCurrentSubjectId();
+      const attempt = retainWithdrawalAttempt(userId, subject, channel, parseWithdrawalFen(this.data.amount));
+      if (!attempt) return;
       this.submitting = true;
       wx.showLoading({ title: '提交中', mask: true });
-      submitWithdraw(amount)
+      submitWithdraw(amount, channel, attempt.id)
         .then(() => {
           wx.hideLoading();
           this.submitting = false;
+          completeWithdrawalAttempt(attempt);
+          if (auth.getUserId() !== userId || getCurrentSubjectId() !== subject) return null;
+          this.loadChannels();
           this.setData({ amount: '' });
           wx.showToast({ title: '提现申请已提交', icon: 'none' });
           // 重新拉取记录与余额，确保展示与后端一致
@@ -234,7 +337,8 @@ Page(
         .catch(error => {
           wx.hideLoading();
           this.submitting = false;
-          wx.showToast({ title: (error && error.message) || '提现申请失败，请稍后重试', icon: 'none' });
+          if (auth.getUserId() === userId && getCurrentSubjectId() === subject)
+            wx.showToast({ title: (error && error.message) || '提现申请失败，请稍后重试', icon: 'none' });
         });
     }
   })

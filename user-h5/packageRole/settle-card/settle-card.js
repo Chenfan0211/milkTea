@@ -1,3 +1,4 @@
+const promotionApi = require('../../utils/promotion-api');
 const loginGuard = require('../../utils/login-guard');
 const { withShare } = require('../../utils/share');
 const { ensureBusinessRole } = require('../../utils/role-page');
@@ -42,6 +43,24 @@ Page(
     },
 
     onLoad(query) {
+      if (query && query.promotion === '1') {
+        return loginGuard.requireLogin(
+          () =>
+            promotionApi
+              .paymentSubject(query.subjectId)
+              .then(role => {
+                this.setData({ ready: true, role, subjectId: role.id, title: '个人收益结算卡' }, () => {
+                  this.loadOnboardStatus();
+                  this.loadCards();
+                });
+              })
+              .catch(error => {
+                this.setData({ ready: false });
+                wx.showToast({ title: (error && error.message) || '个人收益账户暂不可用', icon: 'none' });
+              }),
+          { reason: '登录后可管理个人收益结算卡' }
+        );
+      }
       const fromQuery = query && query.subjectId ? Number(query.subjectId) : null;
       ensureBusinessRole().then(() => this.syncRole(fromQuery));
     },

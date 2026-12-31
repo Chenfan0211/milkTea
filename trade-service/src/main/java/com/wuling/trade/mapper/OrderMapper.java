@@ -4,11 +4,33 @@ import com.baomidou.mybatisplus.core.mapper.BaseMapper;
 import com.wuling.trade.entity.Order;
 import org.apache.ibatis.annotations.Param;
 import org.apache.ibatis.annotations.Select;
+import org.apache.ibatis.annotations.Insert;
 
 import java.util.List;
 import java.util.Map;
 
 public interface OrderMapper extends BaseMapper<Order> {
+
+    @Insert("insert ignore into mall_promotion_first_order(user_id,order_id) values(#{userId},#{orderId})")
+    int claimPromotionFirstOrder(@Param("userId") Long userId, @Param("orderId") Long orderId);
+
+    @Select("select order_id from mall_promotion_first_order where user_id=#{userId} for update")
+    Long findPromotionFirstOrder(@Param("userId") Long userId);
+
+    @Select("select order_id from mall_promotion_first_order where user_id=#{userId}")
+    Long readPromotionFirstOrder(@Param("userId") Long userId);
+
+    @Select("select coalesce(max(id),0) from refund where order_id=#{orderId} and status='SUCCESS' and deleted=0")
+    Long latestSuccessfulRefundId(@Param("orderId") Long orderId);
+
+    @Select("select coalesce(sum(amount),0) from refund where order_id=#{orderId} and status='SUCCESS' and deleted=0")
+    Long successfulRefundTotal(@Param("orderId") Long orderId);
+
+    @Insert("insert into fund_settlement_included_refund(refund_no,order_id,amount) select refund_no,order_id,amount from refund where order_id=#{orderId} and status='SUCCESS' and deleted=0")
+    int captureSettlementIncludedRefunds(@Param("orderId") Long orderId);
+
+    @Select("select count(*) from fund_settlement_included_refund where order_id=#{orderId} and refund_no=#{refundNo}")
+    int isSettlementIncludedRefund(@Param("orderId") Long orderId,@Param("refundNo") String refundNo);
 
     /** 门店绑定的渠道（首个），用于渠道永久归因 */
     @Select("select channel_subject_id from channel_store where store_subject_id = #{storeSubjectId} "

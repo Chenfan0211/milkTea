@@ -46,6 +46,7 @@ const expectedPages = [
   'pages/pay-success/pay-success'
 ];
 const SUBPACKAGE_ROOT = 'packageRole';
+const PROMOTION_SUBPAGE = 'packagePromotion/pages/promotion/promotion';
 const HEALTH_SUBPACKAGE_ROOT = 'packageHealth';
 const HEALTH_SUBPAGE_NAMES = ['capture', 'report', 'history'];
 const expectedSubPageNames = [
@@ -128,7 +129,7 @@ try {
   process.exit(1);
 }
 
-for (const page of [...expectedPages, ...expectedSubPages]) {
+for (const page of [...expectedPages, ...expectedSubPages, PROMOTION_SUBPAGE]) {
   for (const extension of ['js', 'json', 'wxml', 'wxss']) {
     const file = path.join(root, `${page}.${extension}`);
     if (!fs.existsSync(file)) errors.push(`缺少页面文件: ${page}.${extension}`);
@@ -141,6 +142,9 @@ if (JSON.stringify(appJson.pages) !== JSON.stringify(expectedPages)) {
 if (!Array.isArray(appJson.subpackages)) {
   errors.push('app.json 必须声明 subpackages（角色中心、舌象检测、商城）');
 } else {
+  const promotionSub = appJson.subpackages.find(item => item.root === 'packagePromotion');
+  if (!promotionSub || !(promotionSub.pages || []).includes('pages/promotion/promotion'))
+    errors.push('app.json 必须注册商城推广子包');
   const roleSub = appJson.subpackages.find(item => item.root === SUBPACKAGE_ROOT);
   const healthSub = appJson.subpackages.find(item => item.root === HEALTH_SUBPACKAGE_ROOT);
   const rolePages = roleSub ? (roleSub.pages || []).map(p => `${roleSub.root}/${p}`) : [];
@@ -195,6 +199,8 @@ if (!fs.existsSync(lucideDir)) {
 
 function walk(directory) {
   return fs.readdirSync(directory, { withFileTypes: true }).flatMap(entry => {
+    // dist 是历史打包产物，源码检查应覆盖当前项目而不是旧版本副本。
+    if (entry.isDirectory() && ['node_modules', 'assets', 'dist'].includes(entry.name)) return [];
     const target = path.join(directory, entry.name);
     if (entry.isDirectory()) return walk(target);
     return [target];

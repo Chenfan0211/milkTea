@@ -54,6 +54,8 @@ public class ReconcileIssue {
     private String orderNo;
     /** 退款单号（退款冲正异常时记录） */
     private String refundNo;
+    /** 统一资金异常的稳定来源键。 */
+    private String fundingKey;
     /** 系统侧值（如"无快照"、"PENDING"） */
     private String systemValue;
     /** 第三方/预期值（如"应有快照"、"CANCELED"） */

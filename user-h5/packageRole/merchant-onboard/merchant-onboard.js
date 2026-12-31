@@ -1,3 +1,4 @@
+const promotionApi = require('../../utils/promotion-api');
 const loginGuard = require('../../utils/login-guard');
 const { withShare } = require('../../utils/share');
 const { ensureBusinessRole } = require('../../utils/role-page');
@@ -71,7 +72,23 @@ Page(
       submitting: false
     },
 
-    onLoad() {
+    onLoad(query) {
+      if (query && query.promotion === '1') {
+        this.promotionMode = true;
+        return loginGuard.requireLogin(
+          () =>
+            promotionApi
+              .paymentSubject(query.subjectId)
+              .then(role => {
+                this.setData({ ready: true, role, title: '个人收益入驻签约' }, () => this.loadStatus());
+              })
+              .catch(error => {
+                this.setData({ ready: false });
+                wx.showToast({ title: (error && error.message) || '个人收益账户暂不可用', icon: 'none' });
+              }),
+          { reason: '登录后可管理个人收益收款资料' }
+        );
+      }
       ensureBusinessRole().then(() => this.syncRole());
     },
 
@@ -274,7 +291,7 @@ Page(
     openSettleCard() {
       const role = this.data.role;
       if (!role) return;
-      wx.navigateTo({ url: `${SETTLE_CARD_URL}?subjectId=${role.id}` });
+      wx.navigateTo({ url: `${SETTLE_CARD_URL}?subjectId=${role.id}${this.promotionMode ? '&promotion=1' : ''}` });
     },
 
     leaveToRoleCenter() {

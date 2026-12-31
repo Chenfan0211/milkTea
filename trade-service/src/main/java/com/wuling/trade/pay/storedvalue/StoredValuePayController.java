@@ -6,7 +6,6 @@ import com.wuling.common.exception.BusinessException;
 import com.wuling.security.CurrentUser;
 import com.wuling.trade.pay.wxpay.WxPayPrepayResult;
 import com.wuling.trade.port.UserQueryPort;
-import com.wuling.trade.service.PaymentGatewayResolver;
 import com.wuling.trade.service.PaymentService;
 import org.springframework.beans.factory.annotation.Value;
 import org.slf4j.Logger;
@@ -45,19 +44,16 @@ public class StoredValuePayController {
 
     private final StoredValueOrderPort storedValueOrderPort;
     private final PaymentService paymentService;
-    private final PaymentGatewayResolver gatewayResolver;
     private final UserQueryPort userQueryPort;
     private final boolean storedValueDemoEnabled;
 
     public StoredValuePayController(StoredValueOrderPort storedValueOrderPort,
                                     PaymentService paymentService,
-                                    PaymentGatewayResolver gatewayResolver,
                                     UserQueryPort userQueryPort,
                                     @Value("${app.pay.stored-value-demo-enabled:true}")
                                     boolean storedValueDemoEnabled) {
         this.storedValueOrderPort = storedValueOrderPort;
         this.paymentService = paymentService;
-        this.gatewayResolver = gatewayResolver;
         this.userQueryPort = userQueryPort;
         this.storedValueDemoEnabled = storedValueDemoEnabled;
     }
@@ -90,7 +86,8 @@ public class StoredValuePayController {
             throw new BusinessException(ResultCode.BAD_REQUEST, "储值订单金额异常");
         }
 
-        if (storedValueDemoEnabled && gatewayResolver.isMockChannel()) {
+        boolean mockCollection = "MOCK".equalsIgnoreCase(paymentService.storedValueCollectChannel(orderNo));
+        if (storedValueDemoEnabled && mockCollection) {
             if ("PAID".equalsIgnoreCase(order.getPayStatus())) {
                 log.info("储值模拟充值重复请求，订单已入账 orderNo={}", orderNo);
                 return Result.ok(null);
@@ -104,8 +101,11 @@ public class StoredValuePayController {
         if ("PAID".equalsIgnoreCase(order.getPayStatus())) {
             throw new BusinessException(ResultCode.BAD_REQUEST, "该储值订单已完成，请勿重复支付");
         }
+        if (!"UNPAID".equalsIgnoreCase(order.getPayStatus())) {
+            throw new BusinessException(ResultCode.BAD_REQUEST, "该储值订单不可支付");
+        }
 
-        if (gatewayResolver.isMockChannel()) {
+        if (mockCollection) {
             // mock 通道：无真实收银台，交回前端按「本地模拟成功」处理。
             // 明确返回 null 而非伪造支付参数，避免前端误以为拿到了真实签名。
             log.info("储值支付走 mock 通道，不产生真实支付参数 orderNo={}", orderNo);

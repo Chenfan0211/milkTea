@@ -58,6 +58,7 @@ public class BalancePayReconcileJob {
     private final StoredValueBalancePort storedValueBalancePort;
     private final boolean enabled;
     private final TransactionTemplate transactions;
+    private long afterId;
 
     public BalancePayReconcileJob(BalancePayIntentMapper intentMapper,
                                   OrderMapper orderMapper,
@@ -87,20 +88,27 @@ public class BalancePayReconcileJob {
     }
 
     @Scheduled(cron = "${app.balance-pay-reconcile.cron:0 */5 * * * ?}")
-    public void reconcile() {
+    public synchronized void reconcile() {
         if (!enabled) {
             return;
         }
         try {
             List<BalancePayIntent> pendings = intentMapper.selectList(
                     new LambdaQueryWrapper<BalancePayIntent>()
-                            .eq(BalancePayIntent::getStatus, BalancePayIntent.STATUS_PENDING));
+                            .eq(BalancePayIntent::getStatus, BalancePayIntent.STATUS_PENDING)
+                            .gt(BalancePayIntent::getId,afterId).orderByAsc(BalancePayIntent::getId).last("limit 200"));
+            if(pendings.isEmpty() && afterId!=0){
+                afterId=0;
+                pendings=intentMapper.selectList(new LambdaQueryWrapper<BalancePayIntent>()
+                        .eq(BalancePayIntent::getStatus,BalancePayIntent.STATUS_PENDING).orderByAsc(BalancePayIntent::getId).last("limit 200"));
+            }
             if (pendings.isEmpty()) {
                 return;
             }
             int done = 0;
             int compensated = 0;
             for (BalancePayIntent intent : pendings) {
+                if(intent.getId()!=null)afterId=intent.getId();
                 // 只有「较老」的意图才处理：给正常流程留出提交时间，
                 // 避免主事务尚未提交就被误判为悬挂单而回冲（那会造成双重扣款）。
                 if (intent.getCreateTime() != null
@@ -133,39 +141,51 @@ public class BalancePayReconcileJob {
         Order order = orderMapper.selectOne(new LambdaQueryWrapper<Order>()
                 .eq(Order::getOrderNo, intent.getOrderNo())
                 .last("limit 1 for update"));
+        // 循环中拿到的意图可能已经被用户新尝试或另一实例推进；订单锁后重新读取最新意图。
+        var current=intentMapper.selectOne(new LambdaQueryWrapper<BalancePayIntent>().eq(BalancePayIntent::getId,intent.getId()).last("for update"));
+        if(current==null || !BalancePayIntent.STATUS_PENDING.equals(current.getStatus()))return null;
+        if(current.getUserId()==null || current.getAmount()==null || current.getAmount()<=0
+                || !intent.getOrderNo().equals(current.getOrderNo())
+                || order!=null && (!current.getUserId().equals(order.getUserId()) || !current.getAmount().equals(order.getPaidAmount())))
+            return review(current,"原余额支付意图与业务订单身份或金额不匹配");
+        long epoch=current.getAttemptEpoch()==null?1L:current.getAttemptEpoch();
+        var paid=paymentMapper.selectList(new LambdaQueryWrapper<Payment>().eq(Payment::getOrderNo,current.getOrderNo())
+                .in(Payment::getStandardStatus,"PAID","REFUNDING","REFUNDED")
+                .and(q->q.eq(Payment::getBizType,Payment.BIZ_ORDER).or().isNull(Payment::getBizType)).last("for update"));
         String outcome;
-        if (isOrderPaid(intent, order)) {
-            outcome = BalancePayIntent.STATUS_DONE;
-        } else if (!storedValueBalancePort.hasSuccessfulPay("PAY:" + intent.getOrderNo())) {
-            // 已确认没扣款：不再反复扫描，但仍允许原订单补付。
-            outcome = BalancePayIntent.STATUS_NO_DEBIT;
-        } else {
-            storedValueBalancePort.refund(intent.getUserId(), intent.getAmount(),
-                    "COMP:" + intent.getOrderNo(), order == null ? null : order.getStoreSubjectId());
-            outcome = BalancePayIntent.STATUS_COMPENSATED;
+        boolean paidLifecycle=order!=null && (List.of(OrderService.STATUS_PAID,OrderService.STATUS_SHIPPED,OrderService.STATUS_COMPLETED,OrderService.STATUS_REFUNDED).contains(order.getStatus())
+                || OrderService.STATUS_CANCELED.equals(order.getStatus()) && "REFUNDED".equals(order.getRefundStatus()));
+        if(paidLifecycle || !paid.isEmpty()){
+            if(!paidLifecycle || paid.size()!=1)return review(current,"订单与支付记录不一致，请核实资金事实");
+            Payment payment=paid.get(0);
+            if(!order.getId().equals(payment.getOrderId()) || !current.getAmount().equals(payment.getAmount())
+                    || !PaymentService.isStoredValueChannel(payment.getChannel()) || !PaymentService.isStoredValueChannel(order.getPayChannel()))
+                return review(current,"已付款订单缺少唯一匹配的储值支付单");
+            if(!storedValueBalancePort.confirmPayAttempt(current.getUserId(),current.getAmount(),"PAY:"+current.getOrderNo(),epoch))
+                return review(current,"储值扣款已退回、版本错误或未确认，禁止重复补偿及继续支付");
+            outcome=BalancePayIntent.STATUS_DONE;
+        }else{
+            if(order!=null && !List.of(OrderService.STATUS_CREATED,OrderService.STATUS_CANCELED).contains(order.getStatus()))
+                return review(current,"业务订单状态未知");
+            // 营销端在同一事务封存旧尝试、确认是否扣款并幂等补偿，不再把普通查询不存在当作未扣款。
+            outcome=storedValueBalancePort.compensatePayAttempt(current.getUserId(),current.getAmount(),"PAY:"+current.getOrderNo(),epoch);
+            if(!BalancePayIntent.STATUS_COMPENSATED.equals(outcome) && !BalancePayIntent.STATUS_NO_DEBIT.equals(outcome))
+                throw new IllegalStateException("余额支付补偿未获得明确结果");
         }
-        intentMapper.update(updateStatus(intent.getId(), outcome),
+        if(intentMapper.update(updateStatus(current.getId(), outcome),
                 new LambdaQueryWrapper<BalancePayIntent>()
-                        .eq(BalancePayIntent::getId, intent.getId())
-                        .eq(BalancePayIntent::getStatus, BalancePayIntent.STATUS_PENDING));
+                        .eq(BalancePayIntent::getId, current.getId())
+                        .eq(BalancePayIntent::getAttemptEpoch,epoch)
+                        .eq(BalancePayIntent::getStatus, BalancePayIntent.STATUS_PENDING))!=1)throw new IllegalStateException("余额支付补偿结果未提交");
         return outcome;
     }
 
-    /** 订单已进入支付后生命周期，且存在 PAID 支付单。 */
-    private boolean isOrderPaid(BalancePayIntent intent, Order order) {
-        if (order == null) {
-            return false;
-        }
-        if (!OrderService.STATUS_PAID.equals(order.getStatus())
-                && !OrderService.STATUS_SHIPPED.equals(order.getStatus())
-                && !OrderService.STATUS_COMPLETED.equals(order.getStatus())
-                && !OrderService.STATUS_REFUNDED.equals(order.getStatus())) {
-            return false;
-        }
-        Long paidCount = paymentMapper.selectCount(new LambdaQueryWrapper<Payment>()
-                .eq(Payment::getOrderNo, intent.getOrderNo())
-                .eq(Payment::getStandardStatus, "PAID"));
-        return paidCount != null && paidCount > 0;
+    private String review(BalancePayIntent current,String reason){
+        BalancePayIntent patch=updateStatus(current.getId(),BalancePayIntent.STATUS_REVIEW);
+        patch.setReviewReason(reason);
+        if(intentMapper.update(patch,new LambdaQueryWrapper<BalancePayIntent>().eq(BalancePayIntent::getId,current.getId())
+                .eq(BalancePayIntent::getStatus,BalancePayIntent.STATUS_PENDING))!=1)throw new IllegalStateException("余额支付核证状态未提交");
+        return BalancePayIntent.STATUS_REVIEW;
     }
 
     private BalancePayIntent updateStatus(Long id, String status) {

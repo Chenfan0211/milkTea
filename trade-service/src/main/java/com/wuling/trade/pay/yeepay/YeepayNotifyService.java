@@ -5,6 +5,8 @@ import com.yeepay.yop.sdk.utils.DigitalEnvelopeUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.beans.factory.annotation.Value;
+import com.wuling.common.security.InternalFundsSigner;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Service;
 import org.springframework.web.client.RestClient;
@@ -30,6 +32,9 @@ public class YeepayNotifyService {
     private static final Logger log = LoggerFactory.getLogger(YeepayNotifyService.class);
 
     private final RestClient serverInternalRestClient;
+    private String callbackSecret;
+    @Value("${app.pay.callback-secret:}")
+    void setCallbackSecret(String secret) { callbackSecret=secret; }
     /**
      * 支付入账服务：易宝支付回调复用与微信相同的 settlePaid 逻辑。
      *
@@ -112,11 +117,7 @@ public class YeepayNotifyService {
         body.put("ypSettleAmount", nvl(text(root, "ypSettleAmount")));
         body.put("unSplitAmount", nvl(text(root, "unSplitAmount")));
         try {
-            serverInternalRestClient.post()
-                    .uri("/internal/yeepay/clearing-notify")
-                    .body(body)
-                    .retrieve()
-                    .body(Map.class);
+            forwardSigned("/internal/yeepay/clearing-notify",body);
             log.info("已转发清算通知 orderNo={} status={} ypSettleAmount={}",
                     orderNo, status, body.get("ypSettleAmount"));
         } catch (Exception e) {
@@ -166,16 +167,24 @@ public class YeepayNotifyService {
         // 原文留档供排查；截断避免超长
         body.put("raw", raw != null && raw.length() > 4000 ? raw.substring(0, 4000) : nvl(raw));
         try {
-            serverInternalRestClient.post()
-                    .uri("/internal/yeepay/onboard-notify")
-                    .body(body)
-                    .retrieve()
-                    .body(Map.class);
+            forwardSigned("/internal/yeepay/onboard-notify",body);
             log.info("已转发行入网通知 requestNo={} status={}",
                     requestNo, body.get("applicationStatus"));
         } catch (Exception e) {
             // 转发失败时抛出让 controller 回 FAIL，易宝会重试
             throw new IllegalStateException("转发入网通知失败：" + e.getMessage(), e);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private void forwardSigned(String path,Map<String,Object> body) {
+        var proof=InternalFundsSigner.sign(callbackSecret,path,body);
+        Map<String,Object> result=serverInternalRestClient.post().uri(path)
+                .header(InternalFundsSigner.TIMESTAMP_HEADER,proof.timestamp())
+                .header(InternalFundsSigner.SIGNATURE_HEADER,proof.signature())
+                .body(body).retrieve().body(Map.class);
+        if (!InternalFundsSigner.verifyResponse(callbackSecret,path,proof.signature(),result) || !Boolean.TRUE.equals(result.get("ok"))) {
+            throw new IllegalStateException("易宝内部通知确认结果未核实");
         }
     }
 
@@ -209,14 +218,18 @@ public class YeepayNotifyService {
             log.info("易宝退款通知非终态，保持退款中 refundNo={} status={}", refundNo, status);
             return;
         }
+        if (com.wuling.trade.pay.promotion.PromotionPaymentService.isRefund(refundNo)) {
+            com.wuling.trade.service.PaymentService payments = paymentServiceProvider.getIfAvailable();
+            if (payments == null) throw new IllegalStateException("PaymentService 不可用");
+            payments.promotionRefundResult(text(root,"orderId"),refundNo,"YEEPAY");
+            return;
+        }
         com.wuling.trade.service.RefundService refundService =
                 refundServiceProvider.getIfAvailable();
         if (refundService == null) {
             throw new IllegalStateException("RefundService 不可用，无法推进退款状态");
         }
-        String failReason = success ? null
-                : first(text(root, "failReason"), "易宝退款状态：" + status);
-        refundService.onRefundResult(refundNo, success, failReason);
+        refundService.reconcileRefundNotification(text(root,"orderId"),refundNo,"YEEPAY");
         log.info("易宝退款通知已处理 refundNo={} status={} uniqueRefundNo={}",
                 refundNo, status, uniqueRefundNo);
     }

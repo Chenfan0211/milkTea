@@ -1,14 +1,18 @@
 package com.wuling.finance.divide;
 
-import com.wuling.finance.entity.SettlementRecord;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.bind.annotation.RequestHeader;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.HttpStatus;
+import org.springframework.web.server.ResponseStatusException;
+import com.wuling.common.security.InternalFundsSigner;
 
-import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -28,6 +32,10 @@ public class DivideRefundInternalController {
     private static final Logger log = LoggerFactory.getLogger(DivideRefundInternalController.class);
 
     private final DivideRefundService divideRefundService;
+    private String callbackSecret;
+
+    @Value("${app.pay.callback-secret:}")
+    void setCallbackSecret(String secret) { callbackSecret=secret; }
 
     public DivideRefundInternalController(DivideRefundService divideRefundService) {
         this.divideRefundService = divideRefundService;
@@ -36,27 +44,30 @@ public class DivideRefundInternalController {
     /**
      * 构造退款的 {@code divideBackDetail}。
      *
-     * @param body { orderId, refundAmountFen, refundRatio }
+     * @param body { orderId, refundAmountFen, refundRatio, subjectRefundAmounts?, platformRefundAmount?, refundNo? }
      * @return { detail: [...] }；整单未分账时 detail 为空数组
      */
     @PostMapping("/refund/divide-back-detail")
-    public Map<String, Object> buildDetail(@RequestBody Map<String, Object> body) {
-        Long orderId = toLong(body.get("orderId"));
-        long refundAmountFen = toLong(body.get("refundAmountFen")) == null
-                ? 0L : toLong(body.get("refundAmountFen"));
-        Long ratioRaw = toLong(body.get("refundRatio"));
-        Integer refundRatio = ratioRaw == null ? null : ratioRaw.intValue();
-
+    public Map<String, Object> buildDetail(@RequestBody Map<String, Object> body,
+                                           @RequestHeader(value=InternalFundsSigner.TIMESTAMP_HEADER,required=false) String timestamp,
+                                           @RequestHeader(value=InternalFundsSigner.SIGNATURE_HEADER,required=false) String signature) {
+        String path="/internal/yeepay/refund/divide-back-detail";authorize(path,body,timestamp,signature);
         List<Map<String, Object>> detail;
         try {
-            detail = divideRefundService.buildDivideBackDetail(orderId, refundAmountFen, refundRatio);
+            Long orderId=toLong(body.get("orderId")),refundAmountFen=toLong(body.get("refundAmountFen")),ratioRaw=toLong(body.get("refundRatio"));
+            if (orderId==null || refundAmountFen==null || orderId<=0L || refundAmountFen<=0L || ratioRaw!=null && (ratioRaw<0L || ratioRaw>10000L)) throw new IllegalArgumentException("退款金额或比例不合法");
+            Integer refundRatio=ratioRaw==null?null:ratioRaw.intValue();
+            Map<Long, Long> exact = toSubjectAmounts(body.get("subjectRefundAmounts"));
+            Long platformAmount = toLong(body.get("platformRefundAmount"));
+            String merchantNo=str(body.get("merchantNo"));
+            if (merchantNo==null || merchantNo.isBlank()) throw new IllegalStateException("退款原付款商编未核证");
+            detail = divideRefundService.buildDivideBackDetail(orderId, refundAmountFen, refundRatio,
+                    exact, platformAmount, str(body.get("refundNo")),merchantNo);
         } catch (Exception e) {
-            // 归集明细构造失败不能让退款卡住：返回空，退款走平台账户
-            log.error("构造归集明细失败，退款将走平台账户 orderId={} err={}",
-                    orderId, e.getMessage());
-            detail = null;
+            log.warn("退款归集资金待核证 orderId={} err={}",body.get("orderId"),e.getMessage());
+            return InternalFundsSigner.signedResponse(callbackSecret,path,signature,Map.of("verified",false,"detail",List.of(),"message","原资金归集明细尚未核证"));
         }
-        return Map.of("detail", detail == null ? List.of() : detail);
+        return InternalFundsSigner.signedResponse(callbackSecret,path,signature,Map.of("verified",true,"detail",detail==null?List.of():detail));
     }
 
     /**
@@ -66,7 +77,10 @@ public class DivideRefundInternalController {
      */
     @PostMapping("/refund/collect-failure")
     @SuppressWarnings("unchecked")
-    public Map<String, Object> collectFailure(@RequestBody Map<String, Object> body) {
+    public Map<String, Object> collectFailure(@RequestBody Map<String, Object> body,
+                                             @RequestHeader(value=InternalFundsSigner.TIMESTAMP_HEADER,required=false) String timestamp,
+                                             @RequestHeader(value=InternalFundsSigner.SIGNATURE_HEADER,required=false) String signature) {
+        String path="/internal/yeepay/refund/collect-failure";authorize(path,body,timestamp,signature);
         String orderNo = str(body.get("orderNo"));
         String refundNo = str(body.get("refundNo"));
         long amountFen = toLong(body.get("amountFen")) == null ? 0L : toLong(body.get("amountFen"));
@@ -76,17 +90,29 @@ public class DivideRefundInternalController {
                 : List.of();
         divideRefundService.recordCollectFailure(orderNo, refundNo, amountFen,
                 new java.util.HashSet<>(receivers), failReason);
-        return Map.of("ok", true);
+        return InternalFundsSigner.signedResponse(callbackSecret,path,signature,Map.of("ok",true));
+    }
+
+    private Map<Long, Long> toSubjectAmounts(Object value) {
+        if (value == null) return null;
+        if (!(value instanceof Map<?, ?> source)) throw new IllegalArgumentException("subjectRefundAmounts 必须为键值对象");
+        Map<Long, Long> amounts = new LinkedHashMap<>();
+        for (Map.Entry<?, ?> entry : source.entrySet()) {
+            Long subject = toLong(entry.getKey());
+            Long amount = toLong(entry.getValue());
+            if (subject == null || subject <= 0L || amount == null) throw new IllegalArgumentException("精确退款主体或金额无效");
+            if (amounts.putIfAbsent(subject,amount)!=null) throw new IllegalArgumentException("精确退款主体重复");
+        }
+        return amounts;
     }
 
     private Long toLong(Object v) {
         if (v == null) return null;
-        if (v instanceof Number n) return n.longValue();
-        try {
-            return Long.parseLong(String.valueOf(v));
-        } catch (NumberFormatException e) {
-            return null;
-        }
+        return new java.math.BigDecimal(v.toString()).longValueExact();
+    }
+
+    private void authorize(String path,Map<String,Object> body,String timestamp,String signature) {
+        if (!InternalFundsSigner.verify(callbackSecret,path,body,timestamp,signature)) throw new ResponseStatusException(HttpStatus.FORBIDDEN,"退款归集内部资金请求未核证");
     }
 
     private String str(Object v) {

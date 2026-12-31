@@ -21,6 +21,9 @@ public interface PaymentGateway {
     /** 渠道标识，如 WXPAY / MOCK */
     String channel();
 
+    /** 此通道实际发起收款请求的商户身份。 */
+    default String fundMerchantNo() { return null; }
+
     /** 发起支付（返回第三方交易号） */
     String prepay(String orderNo, long amount);
 
@@ -154,6 +157,14 @@ public interface PaymentGateway {
      */
     default String queryRefund(String orderNo, String refundNo) {
         return null;
+    }
+
+    /** 等级整单退款校验支付通道返回的实际退款请求金额。未知金额不推进终态。 */
+    default String queryRefundVerifiedAmount(String orderNo,String refundNo,long expectedAmount) { return null; }
+
+    /** 普通订单允许部分退款，分别核证原订单总额与本次退款额。 */
+    default String queryRefundVerifiedAmounts(String orderNo,String refundNo,long refundAmount,long originalAmount) {
+        return refundAmount==originalAmount?queryRefundVerifiedAmount(orderNo,refundNo,refundAmount):null;
     }
 
     /**

@@ -186,8 +186,8 @@ public class InternalQueryController {
         List<Map<String, Object>> rows = jdbcTemplate.queryForList(
                 "select s.snapshot_no, s.item_count, s.supplier_amount, s.store_amount, "
                         + "s.channel_amount, s.investor_amount, s.platform_amount, s.platform_commission, s.platform_bonus, "
-                        + "s.leader_amount, "
-                        + "o.paid_amount, o.order_type, o.id as order_id "
+                        + "s.leader_amount, s.promotion_rule_version, s.promotion_commission, s.promotion_region_reward, "
+                        + "coalesce(s.funding_paid_amount,s.promotion_paid_amount,o.paid_amount) as paid_amount, o.order_type, o.id as order_id "
                         + "from split_snapshot s left join orders o on o.order_no = s.order_no "
                         + "where s.order_no = ? and s.deleted = 0 order by s.id desc limit 1",
                 orderNo);
@@ -215,6 +215,7 @@ public class InternalQueryController {
         long bonus = nz(row.get("platform_bonus"));
         long investor = nz(row.get("investor_amount"));
         result.put("snapshotNo", row.get("snapshot_no"));
+        result.put("fundingPaidAmount",paid);
         result.put("itemCount", row.get("item_count"));
         result.put("costTotal", supplier);
         result.put("storeShare", store);
@@ -224,6 +225,17 @@ public class InternalQueryController {
         result.put("platformShare", nz(row.get("platform_amount")));
         result.put("platformBonus", bonus);
         result.put("leaderShare", nz(row.get("leader_amount")));
+        if (row.get("promotion_rule_version") != null) {
+            long promotionCommission=nz(row.get("promotion_commission")), promotionRegion=nz(row.get("promotion_region_reward"));
+            var reversal=jdbcTemplate.queryForMap("select coalesce(sum(commission_refund),0) commission,coalesce(sum(region_refund),0) region from promotion_refund_posting where order_id=?",row.get("order_id"));
+            long refundedCommission=nz(reversal.get("commission")), refundedRegion=nz(reversal.get("region"));
+            result.put("promotionCommission",promotionCommission);
+            result.put("promotionRegionReward",promotionRegion);
+            result.put("refundPromotionCommission",refundedCommission);
+            result.put("refundPromotionRegionReward",refundedRegion);
+            result.put("netPromotionCommission",promotionCommission-refundedCommission);
+            result.put("netPromotionRegionReward",promotionRegion-refundedRegion);
+        }
         // 快照未存投资人基础额，按同一口径现算，供前端判断「基础为负」提示
         result.put("base", paid - store - channel - supplier - commission);
         if ("MALL".equalsIgnoreCase(String.valueOf(row.get("order_type")))) {

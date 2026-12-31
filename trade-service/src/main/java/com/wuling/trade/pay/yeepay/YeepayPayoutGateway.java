@@ -35,6 +35,13 @@ public class YeepayPayoutGateway implements PayoutGateway {
         return "YEEPAY";
     }
 
+    @Override public boolean verifyPayee(PayeeRef payee) {
+        return payee != null && settleService.supportsAmountSettlement() && settleService.matchesParent(payee.yeepayParentMerchantNo())
+                && settleService.settlementDirectionMatches(payee.yeepayMerchantNo(),payee.cardFingerprint(),payee.accountName());
+    }
+
+    @Override public boolean supportsNewPayout() { return settleService.supportsAmountSettlement(); }
+
     @Override
     public PayoutResult transfer(String outTradeNo, long amountFen, PayeeRef payee, String remark) {
         if (payee == null || payee.yeepayMerchantNo() == null || payee.yeepayMerchantNo().isBlank()) {
@@ -43,17 +50,23 @@ public class YeepayPayoutGateway implements PayoutGateway {
         if (amountFen <= 0) {
             return new PayoutResult(false, null, "提现金额必须大于 0");
         }
+        if (payee.settleCardId() == null || payee.settleCardId().isBlank()) {
+            return new PayoutResult(false, null, "易宝结算卡未绑定");
+        }
+        if (!verifyPayee(payee)) {
+            return new PayoutResult(false,null,"易宝结算方向与申请收款卡无法核实");
+        }
         try {
             YeepaySettleService.SettleResult result =
-                    settleService.selfSettle(payee.yeepayMerchantNo(), outTradeNo);
+                    settleService.selfSettle(payee.yeepayMerchantNo(), outTradeNo, amountFen);
             if (!result.accepted()) {
                 return new PayoutResult(false, null, result.failReason());
             }
             // 受理成功：返回易宝结算流水号，等结算回调确认
-            return new PayoutResult(true, result.yeepayFlowNo(), null);
+            return new PayoutResult(true, result.yeepayFlowNo(), result.failReason());
         } catch (Exception e) {
-            log.error("易宝结算受理失败 outTradeNo={} err={}", outTradeNo, e.getMessage());
-            return new PayoutResult(false, null, "易宝结算受理失败：" + e.getMessage());
+            log.error("易宝结算结果待确认 outTradeNo={} err={}", outTradeNo, e.getMessage());
+            return new PayoutResult(true, null, "易宝结算提交结果待确认：" + e.getMessage());
         }
     }
 
@@ -72,10 +85,15 @@ public class YeepayPayoutGateway implements PayoutGateway {
             if (result == null) {
                 return null;
             }
-            return new PayoutQueryResult(result.status(), result.message());
+            return new PayoutQueryResult(result.status(), result.message(), result.amountFen(),result.actualReceivedFen(),result.feeFen(),result.providerSettlementNo());
         } catch (Exception e) {
             log.warn("易宝提现查询异常 outTradeNo={} err={}", outTradeNo, e.getMessage());
             return null;
         }
+    }
+
+    @Override public PayoutQueryResult query(String outTradeNo,String merchant,String originalParent) {
+        if (!settleService.matchesParent(originalParent)) return null;
+        return query(outTradeNo,merchant);
     }
 }

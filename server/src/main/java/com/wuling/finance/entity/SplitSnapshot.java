@@ -24,6 +24,15 @@ public class SplitSnapshot {
     private Long investorAmount;
     private Long supplierAmount;
     private Long leaderAmount;
+    private Long promotionOwnerUserId;
+    private Long promotionOwnerSubjectId;
+    private Long promotionRuleVersion;
+    private Boolean promotionFirstOrder;
+    private Long promotionCommission;
+    private Long promotionRegionReward;
+    private Long promotionPaidAmount;
+    private Long fundingPaidAmount;
+    private java.time.LocalDate promotionCompletedDate;
     private Long platformCommission;
     private Long platformBonus;
     private String totalCheck;

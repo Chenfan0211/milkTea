@@ -26,6 +26,8 @@ public class PayoutService {
 
     private final PayoutGatewayResolver gatewayResolver;
     private final UserQueryPort userQueryPort;
+    @org.springframework.beans.factory.annotation.Value("${app.pay.callback-secret:}")
+    private String payoutProofSecret;
 
     public PayoutService(PayoutGatewayResolver gatewayResolver,
                          UserQueryPort userQueryPort) {
@@ -36,6 +38,11 @@ public class PayoutService {
     /** 当前通道是否即时到账（mock=true / wxpay、yeepay=false）。 */
     public boolean isImmediateChannel() {
         return gatewayResolver.active().isImmediate();
+    }
+
+    public boolean isImmediateChannel(String channel) {
+        PayoutGateway gateway = gatewayResolver.resolve(channel);
+        return gateway != null && gateway.isImmediate();
     }
 
     public String activeChannel() {
@@ -53,12 +60,30 @@ public class PayoutService {
      */
     public PayoutGateway.PayoutResult applyWx(String withdrawNo, long amountFen,
                                               Long userId, String remark) {
+        return applyWx(withdrawNo, amountFen, userId, remark, gatewayResolver.activeChannel());
+    }
+
+    public PayoutGateway.PayoutResult applyWx(String withdrawNo, long amountFen,
+                                              Long userId, String remark, String channel) {
+        return applyWx(withdrawNo, amountFen, userId, remark, channel, null);
+    }
+
+    public PayoutGateway.PayoutResult applyWx(String withdrawNo,long amountFen,Long userId,String remark,String channel,String merchant) {
+        return applyWx(withdrawNo,amountFen,userId,remark,channel,merchant,null,null);
+    }
+
+    public PayoutGateway.PayoutResult applyWx(String withdrawNo,long amountFen,Long userId,String remark,String channel,String merchant,String expectedFingerprint,String expectedAppId) {
         String openid = userQueryPort.findOpenid(userId);
         if (openid == null) {
             log.warn("提现出款：openid 缺失 withdrawNo={} userId={}", withdrawNo, userId);
             return new PayoutGateway.PayoutResult(false, null, "收款账户信息缺失，请重新登录后再试");
         }
-        return apply(withdrawNo, amountFen, PayoutGateway.PayeeRef.ofWx(userId, openid), remark);
+        if ("WXPAY".equalsIgnoreCase(channel)) {
+            String actual=com.wuling.common.security.PayoutCardFingerprint.ofOpenid(expectedAppId,openid,payoutProofSecret);
+            if (actual==null || !actual.equals(expectedFingerprint)) return new PayoutGateway.PayoutResult(false,null,"微信收款账号或应用已变更，须重新申请提现");
+        }
+        return apply(withdrawNo, amountFen,
+                new PayoutGateway.PayeeRef(userId, channel, openid, merchant, null,null,null,expectedAppId,null), remark);
     }
 
     /**
@@ -76,10 +101,13 @@ public class PayoutService {
         if (payee == null) {
             return new PayoutGateway.PayoutResult(false, null, "收款方信息缺失");
         }
-        PayoutGateway.PayoutResult result = gatewayResolver.active()
-                .transfer(withdrawNo, amountFen, payee, remark);
+        PayoutGateway gateway = gatewayResolver.resolve(payee.channel());
+        if (gateway == null || !gatewayResolver.availableChannels().contains(gateway.channel())) {
+            return new PayoutGateway.PayoutResult(false, null, "原出款渠道未启用，请恢复该渠道后处理");
+        }
+        PayoutGateway.PayoutResult result = gateway.transfer(withdrawNo, amountFen, payee, remark);
         log.info("提现出款受理 withdrawNo={} channel={} accepted={}",
-                withdrawNo, gatewayResolver.activeChannel(), result.accepted());
+                withdrawNo, gateway.channel(), result.accepted());
         return result;
     }
 
@@ -90,6 +118,31 @@ public class PayoutService {
      * @param yeepayMerchantNo 易宝子商户编号（微信通道可传 null）
      */
     public PayoutGateway.PayoutQueryResult query(String withdrawNo, String yeepayMerchantNo) {
-        return gatewayResolver.active().query(withdrawNo, yeepayMerchantNo);
+        return query(withdrawNo, yeepayMerchantNo, null);
     }
+
+    public PayoutGateway.PayoutQueryResult query(String withdrawNo, String yeepayMerchantNo, String channel) {
+        return query(withdrawNo,yeepayMerchantNo,channel,null);
+    }
+
+    public PayoutGateway.PayoutQueryResult query(String withdrawNo,String yeepayMerchantNo,String channel,String originalParentMerchantNo) {
+        return query(withdrawNo,yeepayMerchantNo,channel,originalParentMerchantNo,null,null);
+    }
+
+    public PayoutGateway.PayoutQueryResult query(String withdrawNo,String yeepayMerchantNo,String channel,String originalParentMerchantNo,String wxAppId,String wxOpenidFingerprint) {
+        PayoutGateway gateway = gatewayResolver.resolve(channel);
+        if (gateway==null) return null;
+        if ("MOCK".equals(gateway.channel()) && !gatewayResolver.availableChannels().contains("MOCK")) return null;
+        if ("WXPAY".equals(gateway.channel())) {
+            if (wxAppId==null || wxAppId.isBlank() || wxOpenidFingerprint==null || wxOpenidFingerprint.isBlank()) return null;
+            return gateway.query(withdrawNo,yeepayMerchantNo,originalParentMerchantNo,wxAppId,wxOpenidFingerprint);
+        }
+        return originalParentMerchantNo==null ? gateway.query(withdrawNo,yeepayMerchantNo):gateway.query(withdrawNo,yeepayMerchantNo,originalParentMerchantNo);
+    }
+    public boolean verifyPayee(PayoutGateway.PayeeRef payee) {
+        PayoutGateway gateway = gatewayResolver.resolve(payee.channel());
+        return gateway != null && gateway.verifyPayee(payee);
+    }
+
+    public java.util.Set<String> availableChannels() { return gatewayResolver.availableChannels(); }
 }

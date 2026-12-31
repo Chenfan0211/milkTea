@@ -61,11 +61,27 @@ public class PayoutGatewayResolver {
         return gateways.get(activeChannel);
     }
 
+    public PayoutGateway resolve(String channel) {
+        if (channel == null || channel.isBlank()) {
+            return active();
+        }
+        return gateways.get(channel.trim().toUpperCase(java.util.Locale.ROOT));
+    }
+
     public String activeChannel() {
         return activeChannel;
     }
 
     public boolean isMockChannel() {
         return DEFAULT_CHANNEL.equals(activeChannel);
+    }
+    public java.util.Set<String> availableChannels() {
+        if (DEFAULT_CHANNEL.equals(activeChannel)) {
+            // 模拟配置下发现真实收款/出款通道时，配置处于需核实状态，暂停新提现。
+            return gateways.keySet().stream().allMatch(DEFAULT_CHANNEL::equals)?java.util.Set.of(DEFAULT_CHANNEL):java.util.Set.of();
+        }
+        return gateways.entrySet().stream().filter(e -> !DEFAULT_CHANNEL.equals(e.getKey()))
+                .filter(e -> e.getValue().supportsNewPayout()).map(Map.Entry::getKey)
+                .collect(java.util.stream.Collectors.toUnmodifiableSet());
     }
 }

@@ -2,7 +2,10 @@ package com.wuling.trade.service;
 
 import com.baomidou.mybatisplus.core.MybatisConfiguration;
 import com.baomidou.mybatisplus.core.metadata.TableInfoHelper;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.wuling.common.exception.BusinessException;
+import com.wuling.common.mq.event.MallPromotionSnapshot;
+import com.wuling.common.mq.event.OrderRefundedEvent;
 import com.wuling.common.outbox.OutboxService;
 import com.wuling.trade.entity.*;
 import com.wuling.trade.mapper.*;
@@ -12,6 +15,7 @@ import com.wuling.trade.port.SettlementQueryPort;
 import org.apache.ibatis.builder.MapperBuilderAssistant;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 
 import java.util.*;
 
@@ -132,6 +136,59 @@ class AfterSaleRefundCompletionTest {
         assertEquals(2, refundBusinessNumbers.size());
     }
 
+    @Test void finalPromotionRefundUsesActualSuccessOrderEvenWhenAnEarlierRefundIdWasRetried() throws Exception {
+        ObjectMapper json = new ObjectMapper();
+        List<String> persistedRefundEvents = new ArrayList<>();
+        when(refunds.refundEventPayloads(eq(order.getOrderNo()), anyString()))
+                .thenAnswer(call -> List.copyOf(persistedRefundEvents));
+        when(outbox.enqueue(anyString(), eq(order.getOrderNo()), eq("ORDER_REFUNDED"), anyString(), eq(order.getOrderNo()), any()))
+                .thenAnswer(call -> { persistedRefundEvents.add(json.writeValueAsString(call.getArgument(5))); return "event"; });
+        order.setStatus("COMPLETED");
+        order.setPaidAmount(300L);
+        order.setPromotionSnapshot(new ObjectMapper().writeValueAsString(new MallPromotionSnapshot(
+                90L, 70L, 2000, 300, 50L, 500, 1L, "PARTNER_COUNTY", "PARTNER_COUNTY", "PARTNER_COUNTY", 10000)));
+        order.setPromotionSettlementPaid(300L);
+        order.setPromotionSettlementCost(140L);
+        order.setPromotionCommission(60L);
+        order.setPromotionRegionReward(50L);
+        itemRows.clear();
+        item(31L, 1); item(32L, 1); item(33L, 1);
+        for (int i = 0; i < itemRows.size(); i++) {
+            OrderItem line = itemRows.get(i);
+            line.setUnitPrice(100L);
+            line.setCostPrice(List.of(0L, 80L, 60L).get(i));
+            line.setSupplierSubjectId(50L);
+        }
+
+        MallAfterSale first = sale(21L, "FAILED", 100L, Map.of(31L, 1));
+        pendingRefund(first);
+        Refund retry = currentRefund;
+        retry.setOriginalAmount(300L);
+        retry.setStatus("FAILED");
+
+        pendingRefund(sale(22L, "REFUNDING", 100L, Map.of(32L, 1)));
+        currentRefund.setOriginalAmount(300L);
+        assertTrue(service.onRefundResult(currentRefund.getRefundNo(), true, null));
+
+        // The retry reuses the original database ID but gets a new refund number.
+        currentRefund = retry;
+        retry.setRefundNo("RF-21-RETRY");
+        retry.setStatus("REFUNDING");
+        first.setStatus("REFUNDING");
+        assertTrue(service.onRefundResult(retry.getRefundNo(), true, null));
+
+        pendingRefund(sale(23L, "REFUNDING", 100L, Map.of(33L, 1)));
+        currentRefund.setOriginalAmount(300L);
+        assertTrue(service.onRefundResult(currentRefund.getRefundNo(), true, null));
+
+        ArgumentCaptor<OrderRefundedEvent> events = ArgumentCaptor.forClass(OrderRefundedEvent.class);
+        verify(outbox, times(3)).enqueue(anyString(), eq(order.getOrderNo()), eq("ORDER_REFUNDED"), anyString(),
+                eq(order.getOrderNo()), events.capture());
+        assertEquals(List.of(20L, 22L, 18L), events.getAllValues().stream().map(OrderRefundedEvent::getPromotionCommissionRefund).toList());
+        assertEquals(60L, events.getAllValues().stream().mapToLong(OrderRefundedEvent::getPromotionCommissionRefund).sum());
+        assertEquals(50L, events.getAllValues().stream().mapToLong(OrderRefundedEvent::getPromotionRegionRefund).sum());
+    }
+
     @Test void originalSuccessfulRefundQueryRepairsOnlyTheOrderProjection() {
         successful(sale(21L, "SUCCESS", 1L, Map.of(31L, 1)));
         successful(sale(22L, "SUCCESS", 1L, Map.of(31L, 1)));
@@ -217,6 +274,7 @@ class AfterSaleRefundCompletionTest {
 
     private void stored(MallAfterSale sale) {
         Refund refund = service.refundAfterSale(order, sale, "退货"); sale.setRefundId(refund.getId());
+        service.syncRefundStatus(order.getOrderNo(),refund.getRefundNo());
     }
 
     private void pendingRefund(MallAfterSale sale) {

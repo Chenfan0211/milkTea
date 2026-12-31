@@ -1,8 +1,13 @@
 package com.wuling.finance.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.wuling.common.api.ResultCode;
 import com.wuling.common.exception.BusinessException;
+import com.wuling.common.mq.MqConstants;
+import com.wuling.common.mq.event.MallPromotionMath;
+import com.wuling.common.mq.event.MallPromotionSnapshot;
 import com.wuling.finance.entity.FundFlow;
 import com.wuling.finance.entity.ReconcileIssue;
 import com.wuling.finance.entity.SettlementRecord;
@@ -23,10 +28,13 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.math.BigInteger;
+import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -46,6 +54,7 @@ import java.util.concurrent.ThreadLocalRandom;
 public class LedgerService {
 
     private static final Logger log = LoggerFactory.getLogger(LedgerService.class);
+    private static final ObjectMapper REFUND_EVENT_JSON = new ObjectMapper();
 
     public static final String SETTLE_PENDING = "PENDING";
     public static final String SETTLE_SETTLEABLE = "SETTLEABLE";
@@ -129,6 +138,10 @@ public class LedgerService {
      * 为它建跨域端口不划算。
      */
     private final org.springframework.jdbc.core.JdbcTemplate paymentJdbcTemplate;
+    private FundRecoveryService fundRecovery;
+
+    @Autowired
+    void setFundRecovery(FundRecoveryService fundRecovery) { this.fundRecovery = fundRecovery; }
 
     /**
      * 兼容既有单元测试的构造（无 JdbcTemplate）。
@@ -176,6 +189,7 @@ public class LedgerService {
         this.subjectQueryPort = subjectQueryPort;
         this.splitCalculator = splitCalculator;
         this.transactionTemplate = new TransactionTemplate(transactionManager);
+        this.transactionTemplate.setIsolationLevel(org.springframework.transaction.TransactionDefinition.ISOLATION_READ_COMMITTED);
         this.depositRecordMapper = depositRecordMapper;
         this.divideRefundService = divideRefundServiceProvider.getIfAvailable();
         this.paymentJdbcTemplate = jdbcTemplate;
@@ -204,7 +218,7 @@ public class LedgerService {
      *
      * @param items 订单明细（含供应商归属与明细金额），用于供应商份额按明细分摊
      */
-    @Transactional(rollbackFor = Exception.class)
+    @Transactional(rollbackFor = Exception.class,isolation=Isolation.READ_COMMITTED)
     public SplitSnapshot executeSplit(Long orderId, String orderNo, long paidAmount, int itemCount,
                                       Long storeSubjectId, Long channelSubjectId, Long productId,
                                       long platformCommission, List<SplitCalculator.LineItem> items) {
@@ -212,7 +226,7 @@ public class LedgerService {
                 productId, null, platformCommission, items);
     }
 
-    @Transactional(rollbackFor = Exception.class)
+    @Transactional(rollbackFor = Exception.class,isolation=Isolation.READ_COMMITTED)
     public SplitSnapshot executeSplit(Long orderId, String orderNo, long paidAmount, int itemCount,
                                       Long storeSubjectId, Long channelSubjectId, Long productId,
                                       Long splitRuleId, long platformCommission,
@@ -221,7 +235,7 @@ public class LedgerService {
                 productId, splitRuleId, null, platformCommission, items);
     }
 
-    @Transactional(rollbackFor = Exception.class)
+    @Transactional(rollbackFor = Exception.class,isolation=Isolation.READ_COMMITTED)
     public SplitSnapshot executeSplit(Long orderId, String orderNo, long paidAmount, int itemCount,
                                       Long storeSubjectId, Long channelSubjectId, Long productId,
                                       Long splitRuleId, SplitRule ruleSnapshot, long platformCommission,
@@ -238,18 +252,52 @@ public class LedgerService {
      *   <li>无团长主体时佣金自然留在平台尾差中（不单独立账）。</li>
      * </ul>
      */
-    @Transactional(rollbackFor = Exception.class)
+    @Transactional(rollbackFor = Exception.class,isolation=Isolation.READ_COMMITTED)
     public SplitSnapshot executeSplit(Long orderId, String orderNo, long paidAmount, int itemCount,
                                       Long storeSubjectId, Long channelSubjectId, Long productId,
                                       Long splitRuleId, SplitRule ruleSnapshot, long platformCommission,
                                       List<SplitCalculator.LineItem> items, boolean mallOrder,
                                       Long leaderSubjectId) {
+        return executeSplit(orderId, orderNo, paidAmount, itemCount, storeSubjectId, channelSubjectId,
+                productId, splitRuleId, ruleSnapshot, platformCommission, items, mallOrder, leaderSubjectId,
+                null, false, null);
+    }
+
+    @Transactional(rollbackFor = Exception.class,isolation=Isolation.READ_COMMITTED)
+    public SplitSnapshot executeSplit(Long orderId, String orderNo, long paidAmount, int itemCount,
+                                      Long storeSubjectId, Long channelSubjectId, Long productId,
+                                      Long splitRuleId, SplitRule ruleSnapshot, long platformCommission,
+                                      List<SplitCalculator.LineItem> items, boolean mallOrder,
+                                      Long leaderSubjectId, MallPromotionSnapshot promotion,
+                                      boolean firstOrder, LocalDate promotionDate) {
+        lockPlatformBudget();
+        Map<String,Object> currentOrder=lockOrder(orderId,orderNo);
         // 幂等快路径：已存在直接返回，避免重复计算。
         SplitSnapshot exists = splitSnapshotMapper.selectOne(new LambdaQueryWrapper<SplitSnapshot>()
                 .eq(SplitSnapshot::getOrderId, orderId));
         if (exists != null) {
             log.info("split snapshot already exists for order {}, skip", orderNo);
             return exists;
+        }
+        if (currentOrder!=null) {
+            Long conflicts=paymentJdbcTemplate.queryForObject("select count(*) from refund_dispatch_history where order_no=? and review_status='CONFLICT'",Long.class,orderNo);
+            if (conflicts!=null && conflicts>0) throw new IllegalStateException("原退款号的终态发生冲突，暂缓新分账: "+orderNo);
+            Long debitReview=paymentJdbcTemplate.queryForObject("select count(*) from balance_pay_intent where order_no=? and deleted=0 and status='REVIEW'",Long.class,orderNo);
+            if (debitReview!=null && debitReview>0) throw new IllegalStateException("储值支付原扣款待核证，暂缓新分账: "+orderNo);
+        }
+        if (promotion==null && currentOrder!=null && List.of("CANCELED","REFUNDED").contains(currentOrder.get("status")) && "REFUNDED".equals(currentOrder.get("refund_status"))) {
+            Long returned=paymentJdbcTemplate.queryForObject("select coalesce(sum(amount),0) from refund where order_id=? and status='SUCCESS' and deleted=0",Long.class,orderId);
+            long original=((Number)currentOrder.get("paid_amount")).longValue();
+            if (returned!=null && returned>=original) {
+                log.info("已整单退款的普通订单不再处理迟到的核销分账事件 orderNo={}",orderNo);
+                return null;
+            }
+        }
+        if (currentOrder!=null) {
+            Object expected=currentOrder.get("funding_settlement_paid");
+            if (expected==null) expected=currentOrder.get("promotion_settlement_paid");
+            if (expected==null) expected=currentOrder.get("paid_amount");
+            if (!(expected instanceof Number) || ((Number)expected).longValue()!=paidAmount) throw new IllegalStateException("原订单确认入账金额与分账事件不一致: "+orderNo);
         }
 
         // ②B：未绑定供应商的商品拒绝分账，避免资金归属不明
@@ -277,6 +325,14 @@ public class LedgerService {
         SplitCalculator.SplitAmount amount = splitCalculator.calc(
                 paidAmount, itemCount, hasChannel, rule, platformCommission,
                 items == null ? List.of() : items, accumulatedInvestorAmount, mallOrder);
+        MallPromotionMath.Allocation promotionAmount = null;
+        if (promotion != null) {
+            if (!mallOrder || promotionDate == null) throw new IllegalArgumentException("商城推广分账事件不完整");
+            promotionAmount = MallPromotionMath.allocate(paidAmount, amount.supplier(), promotion, firstOrder);
+            amount = new SplitCalculator.SplitAmount(promotionAmount.platform(), 0L, 0L, 0L,
+                    promotionAmount.supplier(), 0L, promotionAmount.platform(), 0L);
+            leaderSubjectId = null;
+        }
         if (mallOrder && leaderSubjectId == null && amount.leader() != 0L) {
             // 无归属团长时，成交价中的分销差额归平台；快照与实际入账保持一致。
             amount = new SplitCalculator.SplitAmount(
@@ -289,6 +345,7 @@ public class LedgerService {
         snapshot.setSnapshotNo(nextNo("SN"));
         snapshot.setOrderId(orderId);
         snapshot.setOrderNo(orderNo);
+        snapshot.setFundingPaidAmount(paidAmount);
         snapshot.setItemCount(itemCount);
         snapshot.setPlatformAmount(amount.platform());
         snapshot.setStoreAmount(amount.store());
@@ -296,9 +353,20 @@ public class LedgerService {
         snapshot.setInvestorAmount(amount.investor());
         snapshot.setSupplierAmount(amount.supplier());
         snapshot.setLeaderAmount(amount.leader());
+        if (promotionAmount != null) {
+            snapshot.setPromotionOwnerUserId(promotion.ownerUserId());
+            snapshot.setPromotionOwnerSubjectId(promotion.ownerSubjectId());
+            snapshot.setPromotionRuleVersion(promotion.ruleVersion());
+            snapshot.setPromotionFirstOrder(firstOrder);
+            snapshot.setPromotionCommission(promotionAmount.commission());
+            snapshot.setPromotionRegionReward(promotionAmount.region());
+            snapshot.setPromotionPaidAmount(paidAmount);
+            snapshot.setPromotionCompletedDate(promotionDate);
+        }
         snapshot.setPlatformCommission(amount.platformCommission());
         snapshot.setPlatformBonus(amount.platformBonus());
         long sum = amount.platform() + amount.store() + amount.channel() + amount.investor() + amount.supplier() + amount.leader();
+        if (promotionAmount != null) sum += promotionAmount.commission() + promotionAmount.region();
         if (sum != paidAmount) {
             throw new IllegalStateException("分账守恒校验失败 orderNo=" + orderNo
                     + " expected=" + paidAmount + " actual=" + sum);
@@ -329,6 +397,9 @@ public class LedgerService {
         putIfNonZero(credits, channelSubjectId, amount.channel());
         putIfNonZero(credits, investorSubjectId, amount.investor());
         putIfNonZero(credits, leaderSubjectId, amount.leader());
+        if (promotionAmount != null) {
+            putIfNonZero(credits, promotion.ownerSubjectId(), promotionAmount.commission() + promotionAmount.region());
+        }
 
         // 供应商按明细分别归集到各自主体（成本单价 × 件数，与快照 supplierAmount 同口径）
         if (items != null) {
@@ -359,7 +430,7 @@ public class LedgerService {
     }
 
     /** 兼容旧签名（无明细分摊，供应商归属缺失时会因②B被拒绝） */
-    @Transactional(rollbackFor = Exception.class)
+    @Transactional(rollbackFor = Exception.class,isolation=Isolation.READ_COMMITTED)
     public SplitSnapshot executeSplit(Long orderId, String orderNo, long paidAmount, int itemCount,
                                       Long storeSubjectId, Long channelSubjectId, Long productId,
                                       long platformCommission) {
@@ -385,8 +456,21 @@ public class LedgerService {
         record.setRefundedAmount(0L);
         record.setStatus(SETTLE_SETTLED);
         record.setSettleDate(LocalDate.now());
-        applyChannelInfo(record, snapshot.getOrderNo());
+        applyChannelInfo(record, snapshot.getOrderNo(),snapshot.getPromotionRuleVersion()!=null);
         settlementRecordMapper.insert(record);
+
+        if (subjectId.equals(snapshot.getPromotionOwnerSubjectId()) && snapshot.getPromotionRuleVersion() != null) {
+            long commission = nz(snapshot.getPromotionCommission());
+            long region = nz(snapshot.getPromotionRegionReward());
+            if (amount != commission + region) throw new IllegalStateException("推广账户结算金额不一致");
+            if (commission > 0) post(new Posting(subjectId, "PROMOTER", "INCOME", commission, BUCKET_AVAILABLE,
+                    snapshot.getOrderId(), snapshot.getOrderNo(), record.getId(), "PROMOTION_COMMISSION",
+                    snapshot.getOrderNo(), SETTLE_SETTLED, Boolean.TRUE.equals(snapshot.getPromotionFirstOrder()) ? "首单佣金" : "复购佣金"));
+            if (region > 0) post(new Posting(subjectId, "PROMOTER", "INCOME", region, BUCKET_AVAILABLE,
+                    snapshot.getOrderId(), snapshot.getOrderNo(), record.getId(), "PROMOTION_REGION",
+                    snapshot.getOrderNo(), SETTLE_SETTLED, "区域订单奖励"));
+            return;
+        }
 
         post(new Posting(subjectId,
                 subject == null ? null : subject.getSubjectType(),
@@ -416,36 +500,41 @@ public class LedgerService {
      *       期间分账会被门禁拦住（见 OrderDivideService）。</li>
      * </ul>
      */
-    private void applyChannelInfo(SettlementRecord record, String orderNo) {
-        String channel = resolveFundChannel(orderNo);
+    private void applyChannelInfo(SettlementRecord record, String orderNo,boolean promotion) {
+        String channel = resolveFundChannel(orderNo,promotion);
         record.setFundChannel(channel);
         record.setClearingStatus(SettlementRecord.CHANNEL_YEEPAY.equals(channel)
                 ? SettlementRecord.CLEARING_PENDING
                 : SettlementRecord.CLEARING_SUCCESS);
+        if (SettlementRecord.CHANNEL_YEEPAY.equals(channel) && paymentJdbcTemplate != null) {
+            List<String> merchants = paymentJdbcTemplate.queryForList("select fund_merchant_no from payment where order_no=? "
+                    + "and deleted=0 and (biz_type='ORDER' or biz_type is null) and UPPER(channel)='YEEPAY' "
+                    + "and standard_status in ('PAID','REFUNDING','REFUNDED') order by id desc limit 2", String.class, orderNo);
+            if (merchants.size() == 1 && merchants.get(0) != null && !merchants.get(0).isBlank()) record.setDivideMerchantNo(merchants.get(0));
+        }
     }
 
     /**
      * 解析订单支付渠道。
      *
-     * <p>查不到时按 {@code WXPAY} 兜底：易宝收款是本项目新增能力，
-     * 历史订单与异常情况下默认走微信，避免误标为易宝导致错误分账。
+     * <p>各类订单均以唯一已支付的原交易为依据，缺失或重复支付凭证进入待核查。
      */
-    private String resolveFundChannel(String orderNo) {
-        if (orderNo == null || orderNo.isBlank() || paymentJdbcTemplate == null) {
-            return SettlementRecord.CHANNEL_WXPAY;
-        }
+    private String resolveFundChannel(String orderNo,boolean promotion) {
+        if (paymentJdbcTemplate==null) return promotion?"UNKNOWN":SettlementRecord.CHANNEL_WXPAY;
+        if (orderNo==null || orderNo.isBlank()) return "UNKNOWN";
         try {
             List<String> rows = paymentJdbcTemplate.queryForList(
-                    "select UPPER(channel) from payment "
-                            + "where order_no = ? and deleted = 0 limit 1",
+                    "select UPPER(channel) from payment where order_no = ? and deleted = 0 "
+                            + "and standard_status in('PAID','REFUNDING','REFUNDED') and (biz_type='ORDER' or biz_type is null) "
+                            + "order by id desc limit 2",
                     String.class, orderNo);
-            if (rows.isEmpty() || rows.get(0) == null || rows.get(0).isBlank()) {
-                return SettlementRecord.CHANNEL_WXPAY;
+            if (rows.size()!=1 || rows.get(0)==null || rows.get(0).isBlank()) {
+                return "UNKNOWN";
             }
             return rows.get(0);
         } catch (Exception e) {
-            log.warn("查询订单支付渠道失败，按 WXPAY 兜底 orderNo={} err={}", orderNo, e.getMessage());
-            return SettlementRecord.CHANNEL_WXPAY;
+            log.warn("查询订单支付渠道未确认 orderNo={} err={}", orderNo, e.getMessage());
+            return "UNKNOWN";
         }
     }
 
@@ -461,11 +550,15 @@ public class LedgerService {
      */
     private void recordPlatformSettled(SplitSnapshot snapshot, Long platformSubjectId,
                                        long platformAmount, long commission, long bonus) {
-        if (platformSubjectId == null || platformAmount == 0L) {
+        if (platformSubjectId == null) {
             return;
         }
         SubjectQueryPort.SubjectView subject = subjectQueryPort.findById(platformSubjectId);
         String roleType = subject == null ? null : subject.getSubjectType();
+        if (platformAmount==0L) {
+            if (snapshot.getPromotionRuleVersion()!=null) recordSettledPart(snapshot,platformSubjectId,roleType,0L,"平台退款目标");
+            return;
+        }
         if (platformAmount < 0L) {
             // 平台承担差额：落一条负向 ADJUST 流水，保持「平台剩余」语义不变（负数即承担）。
             recordSettledPart(snapshot, platformSubjectId, roleType, platformAmount, "平台承担差额");
@@ -486,11 +579,8 @@ public class LedgerService {
     }
 
     /** 按给定主体、金额与备注写一条结算记录 + 一条流水。 */
-    private void recordSettledPart(SplitSnapshot snapshot, Long subjectId, String roleType,
+    private SettlementRecord recordSettledPart(SplitSnapshot snapshot, Long subjectId, String roleType,
                                    long amount, String remarkSuffix) {
-        if (amount == 0L) {
-            return;
-        }
         SettlementRecord record = new SettlementRecord();
         record.setRecordNo(nextNo("SR"));
         record.setSubjectId(subjectId);
@@ -503,8 +593,10 @@ public class LedgerService {
         record.setRefundedAmount(0L);
         record.setStatus(SETTLE_SETTLED);
         record.setSettleDate(LocalDate.now());
-        applyChannelInfo(record, snapshot.getOrderNo());
+        applyChannelInfo(record, snapshot.getOrderNo(),snapshot.getPromotionRuleVersion()!=null);
         settlementRecordMapper.insert(record);
+
+        if (amount==0L) return record;
 
         post(new Posting(subjectId,
                 roleType,
@@ -518,17 +610,26 @@ public class LedgerService {
                 snapshot.getOrderNo(),
                 SETTLE_SETTLED,
                 "订单核销分账入账（" + remarkSuffix + "）"));
+        return record;
     }
 
     /** 兼容历史任务：旧 PENDING -> SETTLEABLE（计入可用余额）。 */
-    @Transactional(rollbackFor = Exception.class)
+    @Transactional(rollbackFor = Exception.class,isolation=Isolation.READ_COMMITTED)
     public int settleDue(LocalDate settleDate) {
+        lockPlatformBudget();
         List<SettlementRecord> pendings = settlementRecordMapper.selectList(new LambdaQueryWrapper<SettlementRecord>()
                 .eq(SettlementRecord::getStatus, SETTLE_PENDING)
                 .le(SettlementRecord::getCreateTime, settleDate.plusDays(1).atStartOfDay())
                 .orderByAsc(SettlementRecord::getId));
         int count = 0;
-        for (SettlementRecord record : pendings) {
+        for (SettlementRecord pending : pendings) {
+            SettlementRecord record=settlementRecordMapper.selectByIdForUpdate(pending.getId());
+            if (record==null || !SETTLE_PENDING.equals(record.getStatus())) continue;
+            if (record.getAmount()==null) throw new IllegalStateException("历史待结算缺少金额");
+            if (record.getAmount()==0) {
+                settlementRecordMapper.updateStatusIfCurrent(record.getId(),SETTLE_PENDING,SETTLE_CANCELED);
+                continue;
+            }
             record.setStatus(SETTLE_SETTLEABLE);
             record.setSettleDate(settleDate);
             settlementRecordMapper.updateById(record);
@@ -537,7 +638,7 @@ public class LedgerService {
             SubjectAccount account = ensureAccount(record.getSubjectId());
             post(new Posting(record.getSubjectId(),
                     account.getRoleType(),
-                    "INCOME",
+                    record.getAmount()>0?"INCOME":"ADJUST",
                     record.getAmount(),
                     BUCKET_AVAILABLE,
                     record.getOrderId(),
@@ -569,6 +670,7 @@ public class LedgerService {
     public void reverseForOrder(String orderNo, String refundNo, int refundRatio) {
         Long orderId = selectOrderId(orderNo);
         if (orderId == null) {
+            if (fundRecovery!=null && paymentJdbcTemplate!=null && refundNo!=null) throw new IllegalStateException("原订单分账尚未记账，退款冲正等待原事件: "+orderNo);
             return;
         }
         try {
@@ -590,12 +692,25 @@ public class LedgerService {
                                      Map<Long, Long> subjectRefundAmounts,
                                      long platformCommissionRefund, long platformBonusRefund,
                                      long platformCommissionOriginal, long platformBonusOriginal) {
+        reverseMallAfterSale(orderNo,refundNo,refundRatio,subjectRefundAmounts,platformCommissionRefund,
+                platformBonusRefund,platformCommissionOriginal,platformBonusOriginal,null,null);
+    }
+
+    public void reverseMallAfterSale(String orderNo, String refundNo, int refundRatio,
+                                     Map<Long, Long> subjectRefundAmounts,
+                                     long platformCommissionRefund, long platformBonusRefund,
+                                     long platformCommissionOriginal, long platformBonusOriginal,
+                                     Long promotionCommissionRefund, Long promotionRegionRefund) {
         Long orderId = selectOrderId(orderNo);
-        if (orderId == null) return;
+        if (orderId == null) {
+            if (promotionCommissionRefund != null || fundRecovery!=null && paymentJdbcTemplate!=null && refundNo!=null) throw new IllegalStateException("商城分账尚未完成，退款冲正等待订单快照: "+orderNo);
+            return;
+        }
         try {
             transactionTemplate.executeWithoutResult(status -> reverseInTransaction(orderId, orderNo, refundNo,
                     refundRatio, new MallRefundShares(subjectRefundAmounts, platformCommissionRefund,
-                            platformBonusRefund, platformCommissionOriginal, platformBonusOriginal)));
+                            platformBonusRefund, platformCommissionOriginal, platformBonusOriginal,
+                            nz(promotionCommissionRefund),nz(promotionRegionRefund))));
         } catch (InsufficientBalanceException e) {
             reconcileService.recordOnce(ReconcileIssue.TYPE_REFUND_BALANCE_SHORTAGE, orderNo, refundNo,
                     "账户可用余额=" + e.getAvailable(), "应扣回=" + e.getRequired(),
@@ -644,22 +759,99 @@ public class LedgerService {
     }
 
     private record MallRefundShares(Map<Long, Long> subjects, long commissionRefund, long bonusRefund,
-                                    long commissionOriginal, long bonusOriginal) { }
+                                    long commissionOriginal, long bonusOriginal,
+                                    long promotionCommissionRefund,long promotionRegionRefund) { }
 
     private void reverseInTransaction(Long orderId, String orderNo, String refundNo, int refundRatio,
                                       MallRefundShares shares) {
-        List<SettlementRecord> records = settlementRecordMapper.selectByOrderIdForUpdate(orderId);
+        lockPlatformBudget();
+        lockOrder(orderId,orderNo);
+        List<SettlementRecord> records = new ArrayList<>(settlementRecordMapper.selectByOrderIdForUpdate(orderId));
+        boolean promotionOrder = false;
+        boolean storedValueOrder = records.stream().anyMatch(record -> "STORED_VALUE".equals(record.getFundChannel()));
+        boolean managedOrderRefund = false;
+        Long verifiedRefundAmount = null;
+        if (paymentJdbcTemplate!=null && fundRecovery!=null && (refundNo==null || refundNo.isBlank())) throw new IllegalArgumentException("退款记账缺少唯一原退款单号");
+        if (paymentJdbcTemplate != null && refundNo != null) {
+            Integer count = paymentJdbcTemplate.queryForObject("select count(*) from split_snapshot where order_id=? and deleted=0 and promotion_rule_version is not null", Integer.class, orderId);
+            promotionOrder = count != null && count > 0;
+            if (fundRecovery != null) {
+                var refund = paymentJdbcTemplate.queryForList("select r.id, r.amount, r.complete_time, coalesce(o.promotion_settlement_refund_max_id,0) as included_id,o.funding_settlement_paid, "
+                        + "case when exists(select 1 from fund_settlement_included_refund i where i.order_id=o.id and i.refund_no=r.refund_no and i.amount=r.amount) then 1 else 0 end as included_exact, "
+                        + "case when (o.funding_settlement_paid is not null or r.complete_time>=s.create_time) and r.complete_time>=case when ? then c.effective_time else c.order_refund_effective_time end then 1 else 0 end as managed "
+                        + "from refund r join orders o on o.id=r.order_id join split_snapshot s on s.order_id=o.id and s.deleted=0 join funding_hardening_cutover c on c.id=1 "
+                        + "where r.refund_no=? and r.order_id=? and r.status='SUCCESS' and r.deleted=0",storedValueOrder,refundNo,orderId);
+                if (refund.size()!=1) throw new IllegalStateException("退款冲正缺少唯一已成功的原退款单: "+refundNo);
+                var confirmed=refund.get(0);
+                if (confirmed.get("funding_settlement_paid")!=null) {
+                    if (((Number)confirmed.get("included_exact")).intValue()==1) return;
+                    Long included=paymentJdbcTemplate.queryForObject("select count(*) from fund_settlement_included_refund where refund_no=?",Long.class,refundNo);
+                    if (included!=null && included>0) throw new IllegalStateException("已计入收货净额的原退款金额或订单发生变化: "+refundNo);
+                } else if (promotionOrder && ((Number)confirmed.get("id")).longValue()<=((Number)confirmed.get("included_id")).longValue()) return;
+                if (!promotionOrder) {
+                    Long posted=paymentJdbcTemplate.queryForObject("select count(*) from fund_order_refund_target where refund_no=? and order_id=?",Long.class,refundNo,orderId);
+                    if (posted!=null && posted>0) return;
+                    managedOrderRefund=((Number)confirmed.get("managed")).intValue()==1;
+                    if (!managedOrderRefund) {
+                        // 旧版部分退款没有逐退款单唯一目标。重投递时只能认可已留存的历史账务证据。
+                        Long historicalFlows=paymentJdbcTemplate.queryForObject("select count(*) from fund_flow where order_id=? and biz_type='REFUND' and biz_no=? and deleted=0",Long.class,orderId,refundNo);
+                        if (historicalFlows!=null && historicalFlows>0 || !records.isEmpty() && records.stream().allMatch(r->SETTLE_CANCELED.equals(r.getStatus()))) return;
+                        throw new IllegalStateException("历史退款冲正凭证不足，需人工核证后处理: "+refundNo);
+                    }
+                }
+                if (promotionOrder || managedOrderRefund) {
+                    verifiedRefundAmount=((Number)confirmed.get("amount")).longValue();
+                    if (verifiedRefundAmount<=0) throw new IllegalStateException("原退款金额非法: "+refundNo);
+                }
+            }
+            if (promotionOrder) {
+                requirePriorPromotionRefundsPosted(orderId,orderNo,refundNo);
+                long commissionRefund=shares == null ? 0L : shares.promotionCommissionRefund();
+                long regionRefund=shares == null ? 0L : shares.promotionRegionRefund();
+                if (shares == null) {
+                    Map<String,Object> original = paymentJdbcTemplate.queryForMap("select promotion_commission,promotion_region_reward from split_snapshot where order_id=?",orderId);
+                    Map<String,Object> prior = paymentJdbcTemplate.queryForMap("select coalesce(sum(commission_refund),0) commission, coalesce(sum(region_refund),0) region from promotion_refund_posting where order_id=?",orderId);
+                    commissionRefund=((Number)original.get("promotion_commission")).longValue()-((Number)prior.get("commission")).longValue();
+                    regionRefund=((Number)original.get("promotion_region_reward")).longValue()-((Number)prior.get("region")).longValue();
+                }
+                if (paymentJdbcTemplate.update("insert ignore into promotion_refund_posting(refund_no,order_id,commission_refund,region_refund) values(?,?,?,?)",refundNo,orderId,commissionRefund,regionRefund)==0) return;
+            } else if (managedOrderRefund) {
+                if (paymentJdbcTemplate.update("insert ignore into fund_order_refund_target(refund_no,order_id) values(?,?)",refundNo,orderId)==0) return;
+            }
+        }
+        boolean recoverable = fundRecovery != null && (promotionOrder || managedOrderRefund) && refundNo != null && !refundNo.isBlank();
+        Long promotionPlatform = promotionOrder || recoverable && shares!=null ? platformSubjectId() : null;
         long safeRatio = refundRatio <= 0 ? 10000 : refundRatio;
-        boolean fullReverse = shares == null && safeRatio >= 10000;
+        long remainingTotal=records.stream().filter(r->!SETTLE_CANCELED.equals(r.getStatus())).mapToLong(r->nz(r.getAmount())).reduce(0L,Math::addExact);
+        if (verifiedRefundAmount!=null && (verifiedRefundAmount>remainingTotal || records.isEmpty())) throw new IllegalStateException("退款超过尚未冲正的订单结算净额: "+refundNo);
+        if (verifiedRefundAmount!=null && promotionOrder && shares==null && verifiedRefundAmount!=remainingTotal) throw new IllegalStateException("推广订单部分退款缺少精确佣金和主体份额: "+refundNo);
+        boolean fullReverse = shares == null && (verifiedRefundAmount==null?safeRatio>=10000:verifiedRefundAmount==remainingTotal);
+        if (recoverable && shares!=null && Math.addExact(shares.commissionRefund(),shares.bonusRefund())!=0
+                && promotionPlatform!=null && records.stream().noneMatch(r->promotionPlatform.equals(r.getSubjectId()))) {
+            SplitSnapshot snapshot=splitSnapshotMapper.selectOne(new LambdaQueryWrapper<SplitSnapshot>().eq(SplitSnapshot::getOrderId,orderId));
+            if (snapshot==null || nz(snapshot.getPlatformAmount())!=0) throw new IllegalStateException("原订单平台结算目标缺失: "+orderNo);
+            records.add(recordSettledPart(snapshot,promotionPlatform,"PLATFORM",0L,"平台退款目标"));
+        }
         Map<Long, Long> exact = shares == null ? null : mallRecordRefundShares(records, shares);
+        if (verifiedRefundAmount!=null) {
+            if (exact==null) exact=proportionalRefundShares(records,verifiedRefundAmount);
+            long allocated=exact.values().stream().mapToLong(Long::longValue).reduce(0L,Math::addExact);
+            if (allocated!=verifiedRefundAmount) throw new IllegalStateException("退款主体份额与原退款金额不守恒: "+refundNo);
+        }
         for (SettlementRecord record : records) {
+            boolean platformAdjustment=recoverable && shares!=null && promotionPlatform!=null && promotionPlatform.equals(record.getSubjectId())
+                    && exact!=null && exact.getOrDefault(record.getId(),0L)!=0;
             if (SETTLE_CANCELED.equals(record.getStatus())) {
                 if (exact != null && exact.getOrDefault(record.getId(), 0L) != 0L) {
-                    throw new IllegalStateException("已冲正结算记录仍有退货份额 recordId=" + record.getId());
+                    if (!platformAdjustment || nz(record.getAmount())!=0L || settlementRecordMapper.updateStatusIfCurrent(record.getId(),SETTLE_CANCELED,SETTLE_SETTLED)!=1) {
+                        throw new IllegalStateException("已冲正结算记录仍有退货份额 recordId=" + record.getId());
+                    }
+                    record.setStatus(SETTLE_SETTLED);
+                } else {
+                    continue;
                 }
-                continue;
             }
-            if (SETTLE_PENDING.equals(record.getStatus()) && fullReverse) {
+            if (SETTLE_PENDING.equals(record.getStatus()) && fullReverse && !recoverable) {
                 // 历史待结算尚未进入任何余额桶，只取消，不伪造退款流水。
                 if (settlementRecordMapper.updateStatusIfCurrent(
                         record.getId(), SETTLE_PENDING, SETTLE_CANCELED) != 1) {
@@ -674,7 +866,7 @@ public class LedgerService {
             if (record.getAmount() == null) {
                 throw new IllegalStateException("结算金额非法，无法退款冲正 recordId=" + record.getId());
             }
-            if (record.getAmount() == 0L) {
+            if (record.getAmount() == 0L && !platformAdjustment) {
                 if (exact != null && exact.getOrDefault(record.getId(), 0L) != 0L) {
                     throw new IllegalStateException("退货份额超过已冲正结算金额 recordId=" + record.getId());
                 }
@@ -694,7 +886,9 @@ public class LedgerService {
             // 再与已冲正累计额相加，不能拿扣减后的剩余金额再乘比例。
             long deduct = exact == null ? Math.round(originalAmount * safeRatio / 10000.0)
                     : exact.getOrDefault(record.getId(), 0L);
-            if (exact != null && deduct != 0L && (Long.signum(deduct) != Long.signum(remainingAmount)
+            boolean platformCredit = promotionOrder && deduct < 0L && remainingAmount >= 0L
+                    && record.getSubjectId().equals(promotionPlatform);
+            if (exact != null && deduct != 0L && !platformCredit && !platformAdjustment && (Long.signum(deduct) != Long.signum(remainingAmount)
                     || Math.abs(deduct) > Math.abs(remainingAmount))) {
                 throw new IllegalStateException("退货冲正份额超过结算记录余额 recordId=" + record.getId());
             }
@@ -711,8 +905,9 @@ public class LedgerService {
                 continue;
             }
             if (SETTLE_PENDING.equals(record.getStatus())) {
-                if (settlementRecordMapper.deductAmountIfCurrent(record.getId(), SETTLE_PENDING,
-                        deduct, refundedAmount) != 1) {
+                int updated=platformAdjustment?settlementRecordMapper.adjustPromotionPlatformIfCurrent(record.getId(),SETTLE_PENDING,deduct,refundedAmount)
+                        :settlementRecordMapper.deductAmountIfCurrent(record.getId(),SETTLE_PENDING,deduct,refundedAmount);
+                if (updated != 1) {
                     throw new IllegalStateException("待结算记录冲正失败 recordId=" + record.getId());
                 }
                 record.setAmount(remainingAmount - deduct);
@@ -731,8 +926,8 @@ public class LedgerService {
             // 退款冲正顺序：可用余额 → 押金 → 都不够才抛异常（整批回滚 + 对账异常）。
             // 押金兜底让「提现后被退款」不再必然失败，是 V115 押金设计的核心用途。
             postRefundWithDepositFallback(account, record, orderId, orderNo, refundNo,
-                    deduct, fullAmount, fullReverse, exact == null);
-            if (fullReverse) {
+                    deduct, fullAmount, fullReverse, exact == null, recoverable);
+            if (fullReverse && !recoverable) {
                 // 全退：结算记录直接置 CANCELED（与旧行为一致）
                 if (settlementRecordMapper.updateStatusIfCurrent(
                         record.getId(), record.getStatus(), SETTLE_CANCELED) != 1) {
@@ -741,13 +936,17 @@ public class LedgerService {
                 record.setStatus(SETTLE_CANCELED);
             } else {
                 // 部分退：扣减结算记录金额，保留原状态（后续可继续冲正剩余部分）
-                if (settlementRecordMapper.deductAmountIfCurrent(
-                        record.getId(), record.getStatus(), deduct, refundedAmount) != 1) {
+                int updated = platformAdjustment
+                        ? settlementRecordMapper.adjustPromotionPlatformIfCurrent(record.getId(),record.getStatus(),deduct,refundedAmount)
+                        : platformCredit
+                        ? settlementRecordMapper.creditPromotionPlatformIfCurrent(record.getId(), record.getStatus(), deduct, refundedAmount)
+                        : settlementRecordMapper.deductAmountIfCurrent(record.getId(), record.getStatus(), deduct, refundedAmount);
+                if (updated != 1) {
                     throw new IllegalStateException("结算记录已被并发冲正 recordId=" + record.getId());
                 }
                 record.setAmount(fullAmount - deduct);
                 record.setRefundedAmount(refundedAmount + deduct);
-                if (record.getAmount() == 0L) {
+                if (record.getAmount() == 0L && !(platformAdjustment && verifiedRefundAmount!=null && verifiedRefundAmount<remainingTotal)) {
                     if (settlementRecordMapper.updateStatusIfCurrent(record.getId(), record.getStatus(),
                             SETTLE_CANCELED) != 1) {
                         throw new IllegalStateException("结算记录关闭失败 recordId=" + record.getId());
@@ -756,6 +955,42 @@ public class LedgerService {
                 }
             }
         }
+    }
+
+    private void requirePriorPromotionRefundsPosted(Long orderId, String orderNo, String refundNo) {
+        Map<String, Long> pending = new HashMap<>();
+        paymentJdbcTemplate.query("select r.refund_no,r.amount from refund r join orders o on o.id=r.order_id "
+                        + "left join promotion_refund_posting p on p.refund_no=r.refund_no where r.order_id=? "
+                        + "and r.status='SUCCESS' and r.deleted=0 and p.refund_no is null "
+                        + "and ((o.funding_settlement_paid is not null and not exists(select 1 from fund_settlement_included_refund i "
+                        + "where i.order_id=o.id and i.refund_no=r.refund_no)) or (o.funding_settlement_paid is null "
+                        + "and r.id>coalesce(o.promotion_settlement_refund_max_id,0)))",
+                rs -> { pending.put(rs.getString(1),rs.getLong(2)); },orderId);
+        if (!pending.containsKey(refundNo)) return; // 已冲正的重投递仍由原唯一键保证幂等。
+
+        // 退款成功与出站事件在同一事务提交，而且按订单行锁串行分配 outbox ID。
+        // complete_time 仅精确到秒，退款 ID 会被旧售后重试复用，均不可用来还原成功顺序。
+        Map<String, JsonNode> ordered = new LinkedHashMap<>();
+        for (String payload : paymentJdbcTemplate.queryForList("select payload from event_outbox where aggregate_type='ORDER' "
+                        + "and aggregate_id=? and event_type='ORDER_REFUNDED' and routing_key=? order by id",
+                String.class,orderNo,MqConstants.FINANCE_REVERSE_ROUTING_KEY)) {
+            JsonNode event;
+            try {
+                event=REFUND_EVENT_JSON.readTree(payload);
+            } catch (Exception e) {
+                throw new IllegalStateException("商城退款原出站事件无法解析",e);
+            }
+            String expected=event.path("refundNo").asText();
+            if (!pending.containsKey(expected)) continue;
+            if (!orderNo.equals(event.path("orderNo").asText()) || event.path("orderId").asLong(-1)!=orderId
+                    || event.path("refundAmount").asLong(-1)!=pending.get(expected)) {
+                throw new IllegalStateException("商城退款原出站事件与退款单不一致: "+expected);
+            }
+            JsonNode previous=ordered.putIfAbsent(expected,event);
+            if (previous!=null && !previous.equals(event)) throw new IllegalStateException("商城退款原出站事件冲突: "+expected);
+        }
+        if (!ordered.keySet().containsAll(pending.keySet())) throw new IllegalStateException("商城退款原出站事件缺失");
+        if (!refundNo.equals(ordered.keySet().iterator().next())) throw new IllegalStateException("商城前序退款尚未冲正");
     }
 
     /**
@@ -787,9 +1022,10 @@ public class LedgerService {
                                                long deduct,
                                                long fullAmount,
                                                boolean fullReverse,
-                                               boolean prorated) {
+                                               boolean prorated,
+                                               boolean recoverable) {
         // 负分账（平台承担）与零金额场景不涉及押金兜底，保持原语义
-        if (fullAmount <= 0L || deduct <= 0L) {
+        if (deduct <= 0L || fullAmount <= 0L && !recoverable) {
             post(new Posting(record.getSubjectId(),
                     account.getRoleType(),
                     fullAmount > 0L ? "REFUND" : "ADJUST",
@@ -820,11 +1056,12 @@ public class LedgerService {
         long fromAvailable = Math.min(Math.max(0L, available), deduct);
         long fromDeposit = deduct - fromAvailable;
 
-        if (fromDeposit > deposit) {
-            // 可用余额 + 押金 仍不足：抛异常让外层整批回滚并记对账异常（保持原语义）
+        if (fromDeposit > deposit && !recoverable) {
+            // 无稳定退款目标及追偿记录的历史路径延续原有资金处理方式。
             throw new InsufficientBalanceException(record.getSubjectId(),
                     available + deposit, deduct);
         }
+        if (recoverable) fromDeposit = Math.min(fromDeposit, Math.max(0L, deposit));
 
         String suffix = fullReverse ? "" : prorated ? "（部分退按比例）" : "（部分退按明细）";
         if (fromAvailable > 0L) {
@@ -859,6 +1096,11 @@ public class LedgerService {
                     -fromDeposit, deposit, deposit - fromDeposit,
                     "DEDUCT_REFUND", refundNo, orderNo, null,
                     "售后退款抵扣：订单 " + orderNo + "，退款单 " + refundNo));
+        }
+        if (recoverable) {
+            fundRecovery.recordOrderRecovery("REFUND:" + refundNo + ":" + record.getId(),refundNo,orderId,record.getId(),
+                    record.getSubjectId(),record.getFundChannel(),record.getDivideRequestId(),record.getYeepayDivideDetailNo(),
+                    deduct,Math.addExact(fromAvailable,fromDeposit));
         }
     }
 
@@ -937,6 +1179,39 @@ public class LedgerService {
         return target;
     }
 
+    /** 根据当前未冲正份额和已核实退款分值分配，整数余数依原结算记录 ID 稳定归属。 */
+    static Map<Long,Long> proportionalRefundShares(List<SettlementRecord> records,long refundAmount) {
+        List<SettlementRecord> active=records.stream().filter(r->!SETTLE_CANCELED.equals(r.getStatus())).toList();
+        long total=active.stream().mapToLong(r->r.getAmount()==null?0:r.getAmount()).reduce(0L,Math::addExact);
+        if (refundAmount<=0 || refundAmount>total) throw new IllegalArgumentException("退款金额与剩余结算净额不符");
+        record Remainder(Long id,BigInteger value) { }
+        var remainders=new ArrayList<Remainder>();
+        var amounts=new LinkedHashMap<Long,Long>();
+        BigInteger denominator=BigInteger.valueOf(total);
+        long allocated=0;
+        for (SettlementRecord record:active) {
+            if (record.getAmount()==null || record.getId()==null) throw new IllegalStateException("缺少原结算金额或编号");
+            var fraction=BigInteger.valueOf(record.getAmount()).multiply(BigInteger.valueOf(refundAmount)).divideAndRemainder(denominator);
+            long amount=fraction[0].longValueExact();
+            allocated=Math.addExact(allocated,amount);
+            amounts.put(record.getId(),amount);
+            remainders.add(new Remainder(record.getId(),fraction[1]));
+        }
+        long remainder=Math.subtractExact(refundAmount,allocated);
+        if (remainder!=0) {
+            int sign=Long.signum(remainder);
+            remainders.sort(Comparator.<Remainder,BigInteger>comparing(r->r.value().multiply(BigInteger.valueOf(sign))).reversed().thenComparing(Remainder::id));
+            for (Remainder fraction:remainders) {
+                if (remainder==0) break;
+                if (fraction.value().signum()!=sign) break;
+                amounts.compute(fraction.id(),(id,amount)->Math.addExact(amount,sign));
+                remainder-=sign;
+            }
+            if (remainder!=0) throw new IllegalStateException("退款分摊余数未守恒");
+        }
+        return amounts;
+    }
+
     private Map<Long, Long> mallRecordRefundShares(List<SettlementRecord> records, MallRefundShares shares) {
         Map<Long, Long> byRecord = new HashMap<>();
         Map<Long, Long> unmatched = new HashMap<>(shares.subjects());
@@ -945,13 +1220,18 @@ public class LedgerService {
         List<SettlementRecord> platformRecords = records.stream()
                 .filter(record -> platformId != null && platformId.equals(record.getSubjectId()))
                 .sorted(Comparator.comparing(SettlementRecord::getId)).toList();
-        if (platformId != null && platformRecords.isEmpty()) {
+        if (platformId != null && platformRecords.isEmpty() && Math.addExact(shares.commissionRefund(),shares.bonusRefund())!=0) {
             throw new IllegalStateException("商城退款缺少平台结算记录");
         }
         for (SettlementRecord record : records) {
             if (platformId != null && platformId.equals(record.getSubjectId())) continue;
-            Long amount = unmatched.remove(record.getSubjectId());
-            if (amount != null) byRecord.put(record.getId(), amount);
+            Long outstanding=unmatched.get(record.getSubjectId());
+            if (outstanding==null || outstanding==0L || SETTLE_CANCELED.equals(record.getStatus()) || record.getAmount()==null) continue;
+            long available=record.getAmount();
+            if (Long.signum(available)!=Long.signum(outstanding)) continue;
+            long allocated=outstanding>0?Math.min(outstanding,available):Math.max(outstanding,available);
+            if (allocated!=0L) byRecord.put(record.getId(),allocated);
+            unmatched.put(record.getSubjectId(),Math.subtractExact(outstanding,allocated));
         }
         if (unmatched.values().stream().anyMatch(amount -> amount != 0L)) {
             throw new IllegalStateException("商城退款缺少收款主体结算记录: " + unmatched.keySet());
@@ -1037,7 +1317,7 @@ public class LedgerService {
             throw new BusinessException(ResultCode.NOT_FOUND, "资金账户不存在");
         }
 
-        long amount = Math.abs(posting.changeAmount());
+        long amount = Math.absExact(posting.changeAmount());
         long availableBefore = nz(account.getAvailableBalance());
         long frozenBefore = nz(account.getFrozenBalance());
         long depositBefore = nz(account.getDepositBalance());
@@ -1075,9 +1355,9 @@ public class LedgerService {
                     "不支持的流水类型: " + posting.type());
         }
 
-        long availableAfter = availableBefore + availableDelta;
-        long frozenAfter = frozenBefore + frozenDelta;
-        long depositAfter = depositBefore + depositDelta;
+        long availableAfter = Math.addExact(availableBefore,availableDelta);
+        long frozenAfter = Math.addExact(frozenBefore,frozenDelta);
+        long depositAfter = Math.addExact(depositBefore,depositDelta);
         if (availableAfter < 0) {
             throw new InsufficientBalanceException(posting.subjectId(), availableBefore, -availableDelta);
         }
@@ -1210,6 +1490,25 @@ public class LedgerService {
 
     private Long platformSubjectId() {
         return subjectQueryPort.findFirstByType("PLATFORM");
+    }
+
+    /** 与分红和储值外扣费用预算使用同一平台账户锁，先于结算记录和参与者账户。 */
+    private void lockPlatformBudget() {
+        if (paymentJdbcTemplate==null || fundRecovery==null) return;
+        Long platform=paymentJdbcTemplate.queryForObject("select id from biz_subject where subject_type='PLATFORM' and deleted=0 order by id limit 1",Long.class);
+        if (platform==null) throw new IllegalStateException("平台主体不存在");
+        if (subjectAccountMapper.selectBySubjectIdForUpdate(platform)==null) {
+            ensureAccount(platform);
+            if (subjectAccountMapper.selectBySubjectIdForUpdate(platform)==null) throw new IllegalStateException("平台账户不存在");
+        }
+    }
+
+    /** 同一订单的核销账务、真实退款意图与第三方分账领取串行确认当前订单状态。 */
+    private Map<String,Object> lockOrder(Long orderId,String orderNo) {
+        if (paymentJdbcTemplate==null || fundRecovery==null) return null;
+        var rows=paymentJdbcTemplate.queryForList("select status,refund_status,paid_amount,funding_settlement_paid,promotion_settlement_paid from orders where id=? and order_no=? and deleted=0 for update",orderId,orderNo);
+        if (rows.size()!=1) throw new IllegalStateException("分账或退款事件缺少原订单: "+orderNo);
+        return rows.get(0);
     }
 
     private Long investorOf(Long storeSubjectId) {

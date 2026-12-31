@@ -4,6 +4,7 @@ const authState = require('./auth-state');
 const api = require('./api');
 const { refreshUserProfileFromRemote } = require('./user-profile');
 const { syncRolesFromRemote } = require('./roles');
+const promotionShare = require('./promotion-share');
 
 /**
  * 入口层：让用户「进入小程序即完成微信登录」。
@@ -23,6 +24,7 @@ const ENTRY_PROMPT_COOLDOWN = 12 * 60 * 60 * 1000;
 // 静默登录超时：超过即放行，宁可未登录也不能卡住启动
 const ENTRY_LOGIN_TIMEOUT = 1500;
 const HOME_PATH = '/pages/home/home';
+const MALL_HOME_PATH = '/packageMall/pages/home/home';
 
 // 允许从入口直接还原到具体页的来源（其余一律回首页，避免任意跳转）。
 // key 为 app.json 里的完整页面路径，value 为该页允许透传的参数白名单。
@@ -31,8 +33,8 @@ const ENTRY_TARGET_WHITELIST = {
   'pages/coupon-products/coupon-products': ['couponId', 'storeId'],
   'pages/points-exchange/points-exchange': ['id'],
   'pages/gift-card-purchase/gift-card-purchase': ['id'],
-  'packageMall/pages/home/home': ['referrerId', 'leaderUserId', 'shareUserId'],
-  'packageMall/pages/product-detail/product-detail': ['id', 'referrerId', 'leaderUserId', 'shareUserId']
+  'packageMall/pages/home/home': ['referrerId', 'inviteCode'],
+  'packageMall/pages/product-detail/product-detail': ['id', 'referrerId', 'inviteCode']
 };
 
 let promptEnabled = true;
@@ -174,16 +176,24 @@ function ensureEntryLogin(options = {}) {
 
 /**
  * 还原入口目标页。
- * 只认白名单内的来源页面，其余（含未识别的 scene）一律回首页，
+ * 只认白名单内的来源页面和有效格式的推广码，其余一律回首页，
  * 避免被构造参数跳到任意页面。
  */
 function resolveEntryTarget(options = {}) {
   const opts = options || {};
-  const from = opts.from ? decodeURIComponent(String(opts.from)) : '';
+  let from;
+  let rawQuery;
+  try {
+    from = opts.from ? decodeURIComponent(String(opts.from)) : '';
+    rawQuery = opts.query ? decodeURIComponent(String(opts.query)) : '';
+  } catch (error) {
+    return HOME_PATH;
+  }
+  // 专属小程序码落地启动页，邀请参数已在进入时捕获，直接引导浏览线上商城。
+  if (!from && promotionShare.inviteFromOptions(opts)) return MALL_HOME_PATH;
   const allowed = ENTRY_TARGET_WHITELIST[from];
   if (!allowed) return HOME_PATH;
 
-  const rawQuery = opts.query ? decodeURIComponent(String(opts.query)) : '';
   if (!rawQuery) return `/${from}`;
   const params = rawQuery
     .split('&')

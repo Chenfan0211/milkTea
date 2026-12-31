@@ -58,7 +58,7 @@ class WxRefundNotifyControllerTest {
     }
 
     @Test
-    void grAbnormalRoutesToGiftCardFail() {
+    void grAbnormalKeepsOriginalRefundPending() {
         when(notifyService.verifyAndDecryptRaw(any(), any(), any(), any(), any()))
                 .thenReturn(notification(
                         WxRefundNotifyController.EVENT_REFUND_ABNORMAL,
@@ -72,9 +72,7 @@ class WxRefundNotifyControllerTest {
         ResponseEntity<Map<String, String>> response = callNotify();
 
         assertEquals("SUCCESS", response.getBody().get("code"));
-        verify(giftCardRefundService).onRefundResult(
-                eq("GC202609260001"), eq("GR202609260001"), eq(false), isNull(),
-                contains("ABNORMAL"));
+        verifyNoInteractions(giftCardRefundService);
         verifyNoInteractions(refundService);
     }
 
@@ -93,7 +91,7 @@ class WxRefundNotifyControllerTest {
         ResponseEntity<Map<String, String>> response = callNotify();
 
         assertEquals("SUCCESS", response.getBody().get("code"));
-        verify(refundService).onRefundResult("RF202609260001", true, null);
+        verify(refundService).reconcileRefundNotification("ORDER-1","RF202609260001","WXPAY");
         verifyNoInteractions(giftCardRefundService);
     }
 

@@ -54,6 +54,9 @@ mybatis-plus:
       logic-not-delete-value: 0
 
 app:
+  yeepay:
+    # 与资金服务使用相同的签约外扣费用上限；未确认时不启用新余额分账。
+    balance-divide-max-fee-fen: ${YEEPAY_BALANCE_DIVIDE_MAX_FEE_FEN:-1}
   # 事务内事件 outbox 扫描发布器（储值/优惠券/分账/冲正等最终一致事件）
   outbox:
     enabled: ${OUTBOX_ENABLED:true}
@@ -173,7 +176,7 @@ app:
       # 与 app.pay.channel 同值：SDK 相关 Bean 由该配置条件装配。
       # 保持 mock 时，本段以下配置即使为空也不会被读取，
       # 更不会向微信发起任何请求。
-      channel: ${PAY_CHANNEL:mock}
+      channel: ${WXPAY_CHANNEL:${PAY_CHANNEL:mock}}
       mch-id: ${WXPAY_MCH_ID:}
       app-id: ${WXPAY_APP_ID:}
       api-v3-key: ${WXPAY_API_V3_KEY:}
@@ -212,9 +215,12 @@ app:
     # private-key / yop-public-key 现在存在数据库
     # platform_profile.pay_config，由运营后台「平台主体」页维护，
     # trade-service 启动后经 /internal/platform/yeepay-config 拉取。
-    # 下方环境变量仅作兜底（DB 未配置时才用），正常情况下留空即可。
+    # 平台档案为唯一资金身份来源，启动后认证拉取；旧身份环境变量不作兜底。
+    # YEEPAY_YOP_PUBLIC_KEY 可作为明确配置的平台公钥补充。
     yeepay:
       channel: ${YEEPAY_CHANNEL:}
+      balance-divide-enabled: ${YEEPAY_BALANCE_DIVIDE_ENABLED:false}
+      amount-settlement-enabled: ${YEEPAY_AMOUNT_SETTLEMENT_ENABLED:false}
       app-key: ${YEEPAY_APP_KEY:}
       # 服务商主商编
       merchant-no: ${YEEPAY_MERCHANT_NO:}

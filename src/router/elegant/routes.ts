@@ -602,7 +602,7 @@ export const generatedRoutes: GeneratedRoute[] = [
         path: '/subject/leader',
         component: 'view.subject_leader',
         meta: {
-          title: '团长管理',
+          title: '推广管理',
           icon: 'mdi:account-group',
           order: 8,
           roles: ['R_SUPER', 'R_OPERATION'],

@@ -127,6 +127,12 @@ class DedicatedEndpointConsistencyTest {
             "product-service/src/main/java/com/wuling/product/dto/MallSkuAdminDTO.java",
             // 团长管理（LEADER 主体 + user_leader 归属）
             "server/src/main/java/com/wuling/subject/controller/AdminLeaderController.java",
+            "server/src/main/java/com/wuling/promotion/AdminPromotionController.java",
+            "server/src/main/java/com/wuling/promotion/PromotionIdentityService.java",
+            "server/src/main/java/com/wuling/promotion/PromotionPurchaseService.java",
+            "server/src/main/java/com/wuling/finance/controller/PromotionFinanceController.java",
+            "server/src/main/java/com/wuling/finance/controller/WithdrawalController.java",
+            "server/src/main/java/com/wuling/finance/entity/Withdrawal.java",
             // 入驻与签约：读 fetchOnboards / fetchOnboardMaterial
             "server/src/main/java/com/wuling/subject/onboard/MerchantOnboardController.java",
             // 入驻记录实体（返回字段来自实体属性：requestNo / yeepayMerchantNo / applicationStatus 等）
@@ -141,6 +147,10 @@ class DedicatedEndpointConsistencyTest {
             "src/views/subject/investor/index.vue",
             "src/views/subject/supplier/index.vue",
             "src/views/subject/platform/index.vue",
+            "src/views/subject/platform/YeepayConfigEditor.vue",
+            "src/views/finance/account/PromotionFinancePanel.vue",
+            "src/views/finance/withdraw/index.vue",
+            "src/views/subject/leader/PromotionCalculator.vue",
             // 入驻与签约：读 fetchOnboards / fetchOnboardMaterial（MerchantOnboardController）
             "src/views/subject/onboard/index.vue",
             // 渠道门店绑定弹窗：读 fetchChannelStores（SubjectBindingController）

@@ -103,7 +103,12 @@ public class PaymentGatewayResolver {
 
     public PaymentGateway forPayment(com.wuling.trade.entity.Payment payment) {
         if (payment == null) throw new IllegalStateException("缺少原支付记录，请人工核查");
-        return forChannel(payment.getChannel());
+        PaymentGateway gateway = forChannel(payment.getChannel());
+        if (org.springframework.util.StringUtils.hasText(payment.getFundMerchantNo())
+                && !payment.getFundMerchantNo().equals(gateway.fundMerchantNo())) {
+            throw new IllegalStateException("原支付商编与当前渠道身份不一致，请恢复原商户配置核查");
+        }
+        return gateway;
     }
 
     /** 当前通道标识（大写，如 MOCK / WXPAY） */

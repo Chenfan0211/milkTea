@@ -69,13 +69,13 @@ public class PayoutAccountController {
      * 若不校验，任何人都能查他人结算卡掩码、或给他人主体绑卡——
      * 后者会让别人提现时打到攻击者的卡上，属资金安全事故。
      *
-     * <p>复用 {@code StoreOperatorService.canOperate}：它的实现是
-     * 「user_role_grant 有该主体有效授权 OR app_user.bound_subject_id 匹配」，
-     * 对 STORE / INVESTOR / CHANNEL / SUPPLIER / LEADER 全部适用，无需另建校验器。
+     * <p>复用 {@code StoreOperatorService.canOperatePaymentSubject}：它的实现是
+     * 「个人推广按 promotion_subject 唯一归属校验，门店沿用经营授权校验」，
+     * 不改变门店核销等经营接口的权限边界。
      */
     private void requireSubjectOperator(Long subjectId) {
         Long userId = CurrentUser.require();
-        if (subjectId == null || !storeOperatorService.canOperate(userId, subjectId)) {
+        if (subjectId == null || !storeOperatorService.canOperatePaymentSubject(userId, subjectId)) {
             throw new BusinessException(ResultCode.FORBIDDEN, "无权操作该主体的结算卡");
         }
     }

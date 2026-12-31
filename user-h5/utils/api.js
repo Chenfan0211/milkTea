@@ -837,22 +837,28 @@ function fetchWithdrawRule() {
  * 抛 MissingServletRequestParameterException（HTTP 500）。
  * 因此这里显式拼查询串，amount 单位为「分」。
  */
-function applyWithdraw(subjectId, roleType, amount) {
+function applyWithdraw(subjectId, roleType, amount, fundChannel, clientRequestId) {
   const query =
     'subjectId=' +
     encodeURIComponent(subjectId) +
     '&roleType=' +
     encodeURIComponent(roleType) +
     '&amount=' +
-    encodeURIComponent(amount);
+    encodeURIComponent(amount) +
+    (fundChannel ? `&fundChannel=${encodeURIComponent(fundChannel)}` : '') +
+    (clientRequestId ? `&clientRequestId=${encodeURIComponent(clientRequestId)}` : '');
   return request({
     url: '/api/v1/app/withdrawals?' + query,
     method: 'POST'
   }).then(unwrap);
 }
 
-function fetchWithdrawals() {
-  return request({ url: '/api/v1/app/withdrawals', method: 'GET' }).then(unwrap);
+function fetchWithdrawalBalances(subjectId, roleType) {
+  return request({ url: '/api/v1/app/withdrawals/balance', method: 'GET', data: { subjectId, roleType } }).then(unwrap);
+}
+
+function fetchWithdrawals(subjectId, current = 1, size = 100) {
+  return request({ url: '/api/v1/app/withdrawals', method: 'GET', data: { subjectId, current, size } }).then(unwrap);
 }
 
 // ============================================================
@@ -1161,6 +1167,7 @@ module.exports = {
   fetchInvestorCommission,
   fetchWithdrawRule,
   applyWithdraw,
+  fetchWithdrawalBalances,
   fetchWithdrawals,
   fetchOnboardStatus,
   submitMerchantOnboard,

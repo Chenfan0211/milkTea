@@ -1,12 +1,15 @@
 package com.wuling.trade.pay.yeepay;
 
 import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import com.wuling.common.security.InternalFundsSigner;
+import jakarta.annotation.PostConstruct;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
 import org.springframework.context.event.EventListener;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 import org.springframework.web.client.RestClient;
 
@@ -20,7 +23,7 @@ import java.util.Map;
  * 变更都要改部署配置并重启。改存 {@code platform_profile.pay_config} 后，
  * 运营在后台维护即可。
  *
- * <p><b>生效时机：启动时拉取一次（重启生效）</b>。已确认这是可接受的取舍——
+ * <p><b>生效时机：启动时拉取，失败后重试至成功（重启生效）</b>。
  * 支付配置属于低频变更，重启成本可接受，换来实现简单与行为确定
  * （避免热加载带来的「配置半更新」中间态）。
  *
@@ -36,17 +39,30 @@ import java.util.Map;
 public class YeepayConfigLoader {
 
     private static final Logger log = LoggerFactory.getLogger(YeepayConfigLoader.class);
+    private static final String CONFIG_PATH = "/internal/platform/yeepay-config";
 
     private final YeepayProperties properties;
     private final RestClient serverInternalRestClient;
-    private final ObjectMapper objectMapper;
+    private final String callbackSecret;
+    private boolean loaded;
 
     public YeepayConfigLoader(YeepayProperties properties,
                               @Qualifier("serverInternalRestClient") RestClient serverInternalRestClient,
-                              ObjectMapper objectMapper) {
+                              @Value("${app.pay.callback-secret:}") String callbackSecret) {
         this.properties = properties;
         this.serverInternalRestClient = serverInternalRestClient;
-        this.objectMapper = objectMapper;
+        this.callbackSecret = callbackSecret;
+    }
+
+    @PostConstruct
+    void awaitPlatformConfiguration() {
+        if (properties.isChannelEnabled()) {
+            // 财务服务以平台档案为资金账户来源，交易服务也须等待同一份配置。
+            properties.setPrivateKey(null);
+            properties.setAppKey(null);
+            properties.setMerchantNo(null);
+            properties.setPlatformMerchantNo(null);
+        }
     }
 
     /**
@@ -56,20 +72,23 @@ public class YeepayConfigLoader {
      * 未启用易宝的环境不必依赖 server 的这个接口。
      */
     @EventListener(ApplicationReadyEvent.class)
-    public void loadOnStartup() {
-        if (!properties.isChannelEnabled()) {
-            log.info("易宝通道未启用，跳过配置加载");
+    @Scheduled(initialDelay = 15000, fixedDelay = 15000)
+    public synchronized void loadOnStartup() {
+        if (!properties.isChannelEnabled() || loaded) {
             return;
         }
         try {
+            InternalFundsSigner.Proof proof = InternalFundsSigner.sign(callbackSecret, CONFIG_PATH,
+                    Map.of("subjectId", 1L));
             @SuppressWarnings("unchecked")
             Map<String, Object> response = serverInternalRestClient.get()
-                    .uri("/internal/platform/yeepay-config?subjectId={id}", 1L)
+                    .uri(CONFIG_PATH + "?subjectId={id}", 1L)
+                    .header(InternalFundsSigner.TIMESTAMP_HEADER, proof.timestamp())
+                    .header(InternalFundsSigner.SIGNATURE_HEADER, proof.signature())
                     .retrieve()
                     .body(Map.class);
-            if (response == null) {
-                log.error("易宝配置加载失败：server 无响应。"
-                        + "易宝收款将不可用，微信通道不受影响。");
+            if (!InternalFundsSigner.verifyResponse(callbackSecret, CONFIG_PATH, proof.signature(), response)) {
+                log.error("易宝配置响应未通过认证，等待重试");
                 return;
             }
             if (!Boolean.TRUE.equals(response.get("complete"))) {
@@ -77,10 +96,20 @@ public class YeepayConfigLoader {
                         response.get("reason"));
                 return;
             }
+            if (!hasText(response.get("appKey")) || !hasText(response.get("merchantNo"))
+                    || !hasText(response.get("platformMerchantNo")) || !hasText(response.get("privateKey"))) {
+                log.error("易宝平台资金账户配置不完整，等待重试");
+                return;
+            }
+            if (properties.isSandbox() && !hasText(response.get("yopPublicKey"))
+                    && !hasText(properties.getYopPublicKey())) {
+                log.error("易宝沙箱平台公钥未配置，等待重试");
+                return;
+            }
             applyTo(response);
+            loaded = true;
         } catch (Exception e) {
-            log.error("易宝配置加载异常：{}。易宝收款将不可用，微信通道不受影响。",
-                    e.getMessage());
+            log.error("易宝配置加载异常：{}，等待重试", e.getClass().getSimpleName());
         }
     }
 
@@ -100,10 +129,10 @@ public class YeepayConfigLoader {
         properties.setAppKey(appKey);
         properties.setMerchantNo(merchantNo);
         properties.setPlatformMerchantNo(platformNo);
-        properties.setPrivateKey(privateKey);
         if (yopPublicKey != null && !yopPublicKey.isBlank()) {
             properties.setYopPublicKey(yopPublicKey);
         }
+        properties.setPrivateKey(privateKey);
 
         // 只记录「是否配置」，绝不打印密钥与商编值
         log.info("易宝配置加载完成：appKey={} 服务商商编={} 平台商商编={} 平台公钥={}",
@@ -120,5 +149,9 @@ public class YeepayConfigLoader {
 
     private String str(Object value) {
         return value == null ? null : String.valueOf(value);
+    }
+
+    private boolean hasText(Object value) {
+        return value instanceof String text && !text.isBlank();
     }
 }

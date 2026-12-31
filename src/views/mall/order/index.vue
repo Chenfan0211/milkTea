@@ -83,6 +83,7 @@ function splitMoney(value: number | null): string {
 }
 
 function commissionItems(row: MallOrder): string {
+  if (describeMallSplit(row).isPromotion) return '依据下单锁定费率、首单或复购及平台保底计算';
   const items = row.items ?? [];
   if (!items.length) return '—';
   return items
@@ -96,16 +97,17 @@ function commissionItems(row: MallOrder): string {
 
 const splitGroups: DetailGroup[] = [
   {
-    title: '团长归属',
+    title: '用户归属与分佣规则',
     fields: [
       { label: '归属口径', render: (row: MallOrder) => describeMallSplit(row).attribution },
-      { label: '团长用户 ID', render: (row: MallOrder) => describeMallSplit(row).leaderUserId },
-      { label: '团长主体 ID', render: (row: MallOrder) => describeMallSplit(row).leaderSubjectId },
-      { label: '团长名称', render: (row: MallOrder) => row.leaderName || '—' },
+      { label: '归属人用户 ID', render: (row: MallOrder) => describeMallSplit(row).ownershipUserId },
+      { label: '收益主体 ID', render: (row: MallOrder) => describeMallSplit(row).ownershipSubjectId },
+      { label: '订单佣金类型', render: (row: MallOrder) => describeMallSplit(row).orderType },
+      { label: '分佣规则版本', render: (row: MallOrder) => describeMallSplit(row).ruleVersion },
       { label: '分账状态', render: (row: MallOrder) => describeMallSplit(row).state },
       { label: '分账快照号', render: (row: MallOrder) => row.split?.snapshotNo || '—' },
       { label: '实付金额', render: (row: MallOrder) => splitMoney(row.paidAmount ?? null) },
-      { label: '商品分销佣金（单价 × 件数）', render: (row: MallOrder) => commissionItems(row) }
+      { label: '佣金计算口径', render: (row: MallOrder) => commissionItems(row) }
     ]
   },
   {
@@ -113,7 +115,11 @@ const splitGroups: DetailGroup[] = [
     fields: [
       { label: '平台', render: (row: MallOrder) => splitMoney(describeMallSplit(row).platform.original) },
       { label: '供应商', render: (row: MallOrder) => splitMoney(describeMallSplit(row).supplier.original) },
-      { label: '团长', render: (row: MallOrder) => splitMoney(describeMallSplit(row).leader.original) },
+      {
+        label: '归属佣金（历史团长）',
+        render: (row: MallOrder) => splitMoney(describeMallSplit(row).commission.original)
+      },
+      { label: '区域奖励', render: (row: MallOrder) => splitMoney(describeMallSplit(row).region.original) },
       {
         label: '历史其他分账',
         render: (row: MallOrder) => (row.split?.snapshotNo ? splitMoney(describeMallSplit(row).legacy) : '—')
@@ -139,8 +145,18 @@ const splitGroups: DetailGroup[] = [
         render: (row: MallOrder) => (row.split?.snapshotNo ? splitMoney(describeMallSplit(row).supplier.refunded) : '—')
       },
       {
-        label: '团长',
-        render: (row: MallOrder) => (row.split?.snapshotNo ? splitMoney(describeMallSplit(row).leader.refunded) : '—')
+        label: '归属佣金（历史团长）',
+        render: (row: MallOrder) =>
+          row.split?.snapshotNo ? splitMoney(describeMallSplit(row).commission.refunded) : '—'
+      },
+      {
+        label: '区域奖励',
+        render: (row: MallOrder) => (row.split?.snapshotNo ? splitMoney(describeMallSplit(row).region.refunded) : '—')
+      },
+      {
+        label: '推广收益冲正合计',
+        render: (row: MallOrder) =>
+          row.split?.snapshotNo ? splitMoney(describeMallSplit(row).promotionTotal.refunded) : '—'
       }
     ]
   },
@@ -156,8 +172,17 @@ const splitGroups: DetailGroup[] = [
         render: (row: MallOrder) => (row.split?.snapshotNo ? splitMoney(describeMallSplit(row).supplier.net) : '—')
       },
       {
-        label: '团长',
-        render: (row: MallOrder) => (row.split?.snapshotNo ? splitMoney(describeMallSplit(row).leader.net) : '—')
+        label: '归属佣金（历史团长）',
+        render: (row: MallOrder) => (row.split?.snapshotNo ? splitMoney(describeMallSplit(row).commission.net) : '—')
+      },
+      {
+        label: '区域奖励',
+        render: (row: MallOrder) => (row.split?.snapshotNo ? splitMoney(describeMallSplit(row).region.net) : '—')
+      },
+      {
+        label: '推广收益净额合计',
+        render: (row: MallOrder) =>
+          row.split?.snapshotNo ? splitMoney(describeMallSplit(row).promotionTotal.net) : '—'
       }
     ]
   }
@@ -278,6 +303,18 @@ async function submitShipping() {
 const columns: DataTableColumns<any> = [
   { title: '订单号', key: 'orderNo', width: 175 },
   { title: '用户', key: 'user', width: 120, render: (row: any) => row.user || '—' },
+  {
+    title: '归属人ID',
+    key: 'promotionOwnerUserId',
+    width: 110,
+    render: (row: MallOrder) => describeMallSplit(row).ownershipUserId
+  },
+  {
+    title: '佣金类型',
+    key: 'promotionFirstOrder',
+    width: 115,
+    render: (row: MallOrder) => describeMallSplit(row).orderType
+  },
   { title: '商品', key: 'summary', minWidth: 190, render: (row: MallOrder) => itemSummary(row) },
   {
     title: '实付(元)',

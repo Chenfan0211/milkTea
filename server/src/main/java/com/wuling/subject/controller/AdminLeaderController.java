@@ -38,6 +38,12 @@ public class AdminLeaderController {
     private final JdbcTemplate jdbcTemplate;
 
     private final LeaderAttributionService leaderAttribution;
+    @org.springframework.beans.factory.annotation.Value("${app.mall.promotion.enabled:true}")
+    private boolean promotionEnabled;
+
+    private void assertLegacyWritable() {
+        if (promotionEnabled) throw new BusinessException(ResultCode.BAD_REQUEST,"团长和团长归属已停止新增及变更，请使用推广管理");
+    }
 
     public AdminLeaderController(JdbcTemplate jdbcTemplate, LeaderAttributionService leaderAttribution) {
         this.jdbcTemplate = jdbcTemplate;
@@ -92,6 +98,7 @@ public class AdminLeaderController {
     @PostMapping("/subject/leaders")
     @Transactional(rollbackFor = Exception.class)
     public Result<Map<String, Object>> createLeader(@RequestBody Map<String, Object> payload) {
+        assertLegacyWritable();
         Object userIdValue = payload == null ? null : payload.get("userId");
         if (userIdValue == null) {
             throw new BusinessException(ResultCode.BAD_REQUEST, "userId 不能为空");
@@ -171,6 +178,7 @@ public class AdminLeaderController {
     @DeleteMapping("/subject/leaders/{subjectId}")
     @Transactional(rollbackFor = Exception.class)
     public Result<Void> removeLeader(@PathVariable Long subjectId) {
+        assertLegacyWritable();
         requireLeaderSubject(subjectId);
         jdbcTemplate.update("update biz_subject set status = 'inactive' where id = ?", subjectId);
         jdbcTemplate.update("update user_role_grant set status = 'inactive' "
@@ -208,6 +216,7 @@ public class AdminLeaderController {
     @PostMapping("/user-leader")
     @Transactional(rollbackFor = Exception.class)
     public Result<Map<String, Object>> assignLeader(@RequestBody Map<String, Object> payload) {
+        assertLegacyWritable();
         Object userIdValue = payload == null ? null : payload.get("userId");
         Object leaderUserIdValue = payload == null ? null : payload.get("leaderUserId");
         if (userIdValue == null || leaderUserIdValue == null) {
@@ -224,6 +233,7 @@ public class AdminLeaderController {
     @DeleteMapping("/user-leader/{userId}")
     @Transactional(rollbackFor = Exception.class)
     public Result<Void> removeUserLeader(@PathVariable Long userId) {
+        assertLegacyWritable();
         leaderAttribution.remove(userId);
         return Result.ok();
     }

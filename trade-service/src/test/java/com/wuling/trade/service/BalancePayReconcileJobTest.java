@@ -57,6 +57,7 @@ class BalancePayReconcileJobTest {
                     case "selectList" -> intents.stream()
                             .filter(i -> BalancePayIntent.STATUS_PENDING.equals(i.getStatus()))
                             .toList();
+                    case "selectOne" -> intents.isEmpty()?null:intents.get(0);
                     case "update" -> {
                         BalancePayIntent patch = (BalancePayIntent) args[0];
                         intents.forEach(i -> {
@@ -84,13 +85,12 @@ class BalancePayReconcileJobTest {
                 PaymentMapper.class.getClassLoader(),
                 new Class<?>[]{PaymentMapper.class},
                 (InvocationHandler) (proxy, method, args) -> {
-                    if ("selectCount".equals(method.getName())) {
+                    if ("selectList".equals(method.getName())) {
                         String orderNo = orderNoOf(args[0]);
-                        long n = payments.stream()
+                        return payments.stream()
                                 .filter(p -> orderNo.equals(p.getOrderNo())
                                         && "PAID".equals(p.getStandardStatus()))
-                                .count();
-                        return n;
+                                .toList();
                     }
                     throw new UnsupportedOperationException(method.getName());
                 });
@@ -105,6 +105,13 @@ class BalancePayReconcileJobTest {
             public boolean hasSuccessfulPay(String bizNo) {
                 return successfulPayExists;
             }
+
+            @Override public String compensatePayAttempt(Long userId,long amount,String bizNo,long epoch){
+                if(!successfulPayExists)return "NO_DEBIT";
+                refunds.add(new long[]{userId,amount});return "COMPENSATED";
+            }
+
+            @Override public boolean confirmPayAttempt(Long userId,long amount,String bizNo,long epoch){return successfulPayExists;}
 
             @Override
             public void refund(Long userId, long amount, String bizNo, Long storeSubjectId) {
@@ -150,10 +157,12 @@ class BalancePayReconcileJobTest {
         pendingIntent("WX-1", 5);
         Order order = new Order();
         order.setOrderNo("WX-1");
+        order.setId(1L);order.setUserId(9L);order.setPaidAmount(1390L);order.setPayChannel("STORED_VALUE");
         order.setStatus(OrderService.STATUS_PAID);
         orders.add(order);
         Payment payment = new Payment();
         payment.setOrderNo("WX-1");
+        payment.setOrderId(1L);payment.setAmount(1390L);payment.setChannel("STORED_VALUE");
         payment.setStandardStatus("PAID");
         payments.add(payment);
 
@@ -169,6 +178,7 @@ class BalancePayReconcileJobTest {
         pendingIntent("WX-2", 5);
         Order order = new Order();
         order.setOrderNo("WX-2");
+        order.setId(1L);order.setUserId(9L);order.setPaidAmount(1390L);order.setPayChannel("STORED_VALUE");
         order.setStatus(OrderService.STATUS_CREATED); // 仍是待支付
         orders.add(order);
 
@@ -180,19 +190,20 @@ class BalancePayReconcileJobTest {
     }
 
     @Test
-    @DisplayName("订单已支付但缺支付单 → 仍视为悬挂单回冲（两段缺一不可）")
-    void paidButNoPaymentRecordStillRefunds() {
+    @DisplayName("订单已支付但缺支付单 → 待核证，不自动退回可能已交付订单的扣款")
+    void paidButNoPaymentRecordRequiresReview() {
         pendingIntent("WX-3", 5);
         Order order = new Order();
         order.setOrderNo("WX-3");
+        order.setId(1L);order.setUserId(9L);order.setPaidAmount(1390L);order.setPayChannel("STORED_VALUE");
         order.setStatus(OrderService.STATUS_PAID);
         orders.add(order);
         // 故意不放 PAID 支付单
 
         job.reconcile();
 
-        assertEquals(BalancePayIntent.STATUS_COMPENSATED, intents.get(0).getStatus());
-        assertEquals(1, refunds.size(), "缺支付单也必须回冲，否则对不上账");
+        assertEquals(BalancePayIntent.STATUS_REVIEW, intents.get(0).getStatus());
+        assertTrue(refunds.isEmpty());
     }
 
     @Test
@@ -201,10 +212,12 @@ class BalancePayReconcileJobTest {
         pendingIntent("WX-5", 5);
         Order order = new Order();
         order.setOrderNo("WX-5");
+        order.setId(1L);order.setUserId(9L);order.setPaidAmount(1390L);order.setPayChannel("STORED_VALUE");
         order.setStatus(OrderService.STATUS_COMPLETED);
         orders.add(order);
         Payment payment = new Payment();
         payment.setOrderNo("WX-5");
+        payment.setOrderId(1L);payment.setAmount(1390L);payment.setChannel("STORED_VALUE");
         payment.setStandardStatus("PAID");
         payments.add(payment);
 
@@ -215,22 +228,24 @@ class BalancePayReconcileJobTest {
     }
 
     @Test
-    @DisplayName("旧 VERIFIED 状态不再视为支付终态 → 回冲余额")
-    void legacyVerifiedStatusStillRefunds() {
+    @DisplayName("旧 VERIFIED 状态与支付记录不一致 → 待核证")
+    void legacyVerifiedStatusRequiresReview() {
         pendingIntent("WX-6", 5);
         Order order = new Order();
         order.setOrderNo("WX-6");
+        order.setId(1L);order.setUserId(9L);order.setPaidAmount(1390L);order.setPayChannel("STORED_VALUE");
         order.setStatus("VERIFIED");
         orders.add(order);
         Payment payment = new Payment();
         payment.setOrderNo("WX-6");
+        payment.setOrderId(1L);payment.setAmount(1390L);payment.setChannel("STORED_VALUE");
         payment.setStandardStatus("PAID");
         payments.add(payment);
 
         job.reconcile();
 
-        assertEquals(BalancePayIntent.STATUS_COMPENSATED, intents.get(0).getStatus());
-        assertEquals(1, refunds.size(), "旧 VERIFIED 不得再作为完成态");
+        assertEquals(BalancePayIntent.STATUS_REVIEW, intents.get(0).getStatus());
+        assertTrue(refunds.isEmpty());
     }
     @Test
     @DisplayName("无成功扣款记录（余额不足等）→ 标记 NO_DEBIT 保留补付能力，绝不退款")
@@ -239,6 +254,7 @@ class BalancePayReconcileJobTest {
         pendingIntent("WX-7", 5);
         Order order = new Order();
         order.setOrderNo("WX-7");
+        order.setId(1L);order.setUserId(9L);order.setPaidAmount(1390L);order.setPayChannel("STORED_VALUE");
         order.setStatus(OrderService.STATUS_CREATED);
         orders.add(order);
 

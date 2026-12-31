@@ -65,19 +65,20 @@ public class YeepaySettleCardService {
             JsonNode root = parse(response);
             String returnCode = text(root, "returnCode");
             if ("UA00000".equals(returnCode)) {
-                return new BindResult(true, text(root, "bindId"), null);
+                String bindId=text(root,"bindId");
+                return new BindResult(true, bindId, null,bindId==null || bindId.isBlank());
             }
             // UA40006 提现卡已存在：视为成功，但拿不到 bindId，需用查询接口补
             if ("UA40006".equals(returnCode)) {
-                return new BindResult(true, null, null);
+                return new BindResult(true, null, null,true);
             }
             String returnMsg = text(root, "returnMsg");
             log.warn("易宝结算卡绑定失败 merchantNo={} code={} msg={}",
                     merchantNo, returnCode, returnMsg);
-            return new BindResult(false, null, returnMsg == null ? "绑定失败（" + returnCode + "）" : returnMsg);
+            return new BindResult(false, null, returnMsg == null ? "绑定失败（" + returnCode + "）" : returnMsg,returnCode==null || returnCode.isBlank());
         } catch (Exception e) {
             log.error("易宝结算卡绑定异常 merchantNo={} err={}", merchantNo, e.getMessage());
-            return new BindResult(false, null, "绑定请求异常：" + e.getMessage());
+            return new BindResult(false, null, "绑定请求结果待核实",true);
         }
     }
 
@@ -98,6 +99,7 @@ public class YeepaySettleCardService {
     }
 
     /** 绑定结果。 */
-    public record BindResult(boolean accepted, String settleCardId, String failReason) {
+    public record BindResult(boolean accepted, String settleCardId, String failReason,boolean unknown) {
+        public BindResult(boolean accepted,String settleCardId,String failReason) { this(accepted,settleCardId,failReason,false); }
     }
 }

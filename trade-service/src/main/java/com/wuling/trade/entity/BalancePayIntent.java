@@ -33,6 +33,7 @@ public class BalancePayIntent {
     public static final String STATUS_DONE = "DONE";
     /** 状态：已回冲（发现悬挂单后把余额退回） */
     public static final String STATUS_COMPENSATED = "COMPENSATED";
+    public static final String STATUS_REVIEW = "REVIEW";
 
     @TableId(type = IdType.AUTO)
     private Long id;
@@ -40,6 +41,8 @@ public class BalancePayIntent {
     private Long userId;
     private Long amount;
     private String status;
+    private Long attemptEpoch;
+    private String reviewReason;
     private LocalDateTime createTime;
     private LocalDateTime updateTime;
 

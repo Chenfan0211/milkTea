@@ -143,10 +143,11 @@ Page(
         this.productRequestId = requestId;
         if (!reset) this.setData({ loadingMore: true });
 
-        Promise.all([api.fetchMallProducts({ page, size: PAGE_SIZE, categoryId }), mall.fetchLeaderBuyer()])
-          .then(([result, leaderBuyer]) => {
+        api
+          .fetchMallProducts({ page, size: PAGE_SIZE, categoryId })
+          .then(result => {
             if (this.productRequestId !== requestId) return;
-            const records = ((result && result.records) || []).map(row => mall.normalizeProduct(row, leaderBuyer));
+            const records = ((result && result.records) || []).map(row => mall.normalizeProduct(row));
             const products = reset ? records : this.data.products.concat(records);
             const total = Number(result && result.total) || products.length;
             this.setData({

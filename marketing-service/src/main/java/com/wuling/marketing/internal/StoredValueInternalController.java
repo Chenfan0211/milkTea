@@ -1,15 +1,20 @@
 package com.wuling.marketing.internal;
 
 import com.wuling.common.exception.BusinessException;
+import com.wuling.common.api.ResultCode;
+import com.wuling.common.security.InternalFundsSigner;
 import com.wuling.marketing.entity.StoredValueOrder;
 import com.wuling.marketing.service.StoredValueService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.HttpHeaders;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestParam;
+import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.util.StringUtils;
@@ -39,6 +44,9 @@ public class StoredValueInternalController {
     private static final Logger log = LoggerFactory.getLogger(StoredValueInternalController.class);
 
     private final StoredValueService storedValueService;
+    private static final String BASE="/internal/stored-value-orders";
+    @Value("${app.pay.callback-secret:}")
+    private String callbackSecret;
 
     public StoredValueInternalController(StoredValueService storedValueService) {
         this.storedValueService = storedValueService;
@@ -51,14 +59,17 @@ public class StoredValueInternalController {
      * 与「查询失败（抛异常）」，避免把故障当作业务空结果。
      */
     @GetMapping("/{orderNo}")
-    public Map<String, Object> findByOrderNo(@PathVariable String orderNo) {
+    public Map<String, Object> findByOrderNo(@PathVariable String orderNo,@RequestHeader HttpHeaders headers) {
+        String action=BASE+"/"+orderNo;
+        String signature=authenticate(action,Map.of("orderNo",orderNo),headers);
         StoredValueOrder order;
         try {
             order = storedValueService.requireByOrderNo(orderNo);
-        } catch (Exception e) {
+        } catch (BusinessException e) {
+            if(e.getCode()!=ResultCode.NOT_FOUND)throw e;
             // 订单确实不存在：返回 found=false，由调用方决定如何处理
             log.info("内部查询储值订单不存在 orderNo={}", orderNo);
-            return Map.of("found", false);
+            return response(action,signature,Map.of("found", false));
         }
         Map<String, Object> body = new HashMap<>();
         body.put("found", true);
@@ -66,7 +77,7 @@ public class StoredValueInternalController {
         body.put("userId", order.getUserId());
         body.put("amount", order.getAmount());
         body.put("payStatus", order.getPayStatus());
-        return body;
+        return response(action,signature,body);
     }
 
     /**
@@ -77,18 +88,22 @@ public class StoredValueInternalController {
      */
     @PostMapping("/{orderNo}/settle")
     public Map<String, Object> settle(@PathVariable String orderNo,
-                                      @RequestBody Map<String, Object> body) {
+                                      @RequestBody Map<String, Object> body,@RequestHeader HttpHeaders headers) {
+        String action=BASE+"/"+orderNo+"/settle";
+        String signature=authenticate(action,body,headers);
         String transactionId = asString(body.get("transactionId"));
         String payerOpenid = asString(body.get("payerOpenid"));
         Long callbackAmount = asLong(body.get("callbackAmount"));
+        String channel = asString(body.get("channel"));
+        String merchantNo = asString(body.get("merchantNo"));
 
         StoredValueOrder order = storedValueService.markPaid(
-                orderNo, transactionId, payerOpenid, callbackAmount);
+                orderNo, transactionId, payerOpenid, callbackAmount, channel, merchantNo);
         log.info("内部驱动储值入账完成 orderNo={} payStatus={}", orderNo, order.getPayStatus());
-        return Map.of(
+        return response(action,signature,Map.of(
                 "orderNo", order.getOrderNo(),
                 "payStatus", order.getPayStatus()
-        );
+        ));
     }
 
     /**
@@ -104,22 +119,44 @@ public class StoredValueInternalController {
      * @return { success: true } 或 { success: false, message: "..." }
      */
     @PostMapping("/balance/pay")
-    public Map<String, Object> payWithBalance(@RequestBody Map<String, Object> body) {
+    public Map<String, Object> payWithBalance(@RequestBody Map<String, Object> body,@RequestHeader HttpHeaders headers) {
+        String action=BASE+"/balance/pay";
+        String signature=authenticate(action,body,headers);
         Long userId = asLong(body.get("userId"));
         Long amount = asLong(body.get("amount"));
         String bizNo = asString(body.get("bizNo"));
-        if (userId == null || amount == null) {
-            return Map.of("success", false, "message", "缺少 userId 或 amount");
+        Long epoch=asLong(body.get("attemptEpoch"));
+        if (userId == null || amount == null || epoch==null) {
+            return response(action,signature,Map.of("success", false, "message", "缺少 userId、amount 或 attemptEpoch"));
         }
         try {
-            storedValueService.payWithBalance(userId, amount, bizNo);
-            return Map.of("success", true);
+            storedValueService.payWithBalance(userId, amount, bizNo,epoch);
+            return response(action,signature,Map.of("success", true));
         } catch (BusinessException e) {
             // 业务性失败（余额不足等）如实回传，让 trade 决定是否回滚整个订单事务
             log.info("储值余额扣款未成功 userId={} amount={} bizNo={} reason={}",
                     userId, amount, bizNo, e.getMessage());
-            return Map.of("success", false, "message", e.getMessage());
+            return response(action,signature,Map.of("success", false, "message", e.getMessage()));
         }
+    }
+
+    @PostMapping("/balance/compensate-pay")
+    public Map<String,Object> compensatePay(@RequestBody Map<String,Object> body,@RequestHeader HttpHeaders headers){
+        String action=BASE+"/balance/compensate-pay";
+        String signature=authenticate(action,body,headers);
+        Long userId=asLong(body.get("userId")), amount=asLong(body.get("amount")), epoch=asLong(body.get("attemptEpoch"));
+        if(userId==null || amount==null || epoch==null)return response(action,signature,Map.of("success",false,"message","原支付尝试参数缺失"));
+        String outcome=storedValueService.compensatePayAttempt(userId,amount,asString(body.get("bizNo")),epoch);
+        return response(action,signature,Map.of("outcome",outcome));
+    }
+
+    @PostMapping("/balance/confirm-pay")
+    public Map<String,Object> confirmPay(@RequestBody Map<String,Object> body,@RequestHeader HttpHeaders headers){
+        String action=BASE+"/balance/confirm-pay";
+        String signature=authenticate(action,body,headers);
+        Long userId=asLong(body.get("userId")), amount=asLong(body.get("amount")), epoch=asLong(body.get("attemptEpoch"));
+        if(userId==null || amount==null || epoch==null)return response(action,signature,Map.of("confirmed",false));
+        return response(action,signature,Map.of("confirmed",storedValueService.confirmPayAttempt(userId,amount,asString(body.get("bizNo")),epoch)));
     }
 
     /**
@@ -131,20 +168,22 @@ public class StoredValueInternalController {
      * @return { success: true } 或 { success: false, message: "..." }
      */
     @PostMapping("/balance/refund")
-    public Map<String, Object> refundToBalance(@RequestBody Map<String, Object> body) {
+    public Map<String, Object> refundToBalance(@RequestBody Map<String, Object> body,@RequestHeader HttpHeaders headers) {
+        String action=BASE+"/balance/refund";
+        String signature=authenticate(action,body,headers);
         Long userId = asLong(body.get("userId"));
         Long amount = asLong(body.get("amount"));
         String bizNo = asString(body.get("bizNo"));
         if (userId == null || amount == null) {
-            return Map.of("success", false, "message", "缺少 userId 或 amount");
+            return response(action,signature,Map.of("success", false, "message", "缺少 userId 或 amount"));
         }
         try {
             storedValueService.refundToBalance(userId, amount, bizNo);
-            return Map.of("success", true);
+            return response(action,signature,Map.of("success", true));
         } catch (BusinessException e) {
             log.info("储值余额退回未成功 userId={} amount={} bizNo={} reason={}",
                     userId, amount, bizNo, e.getMessage());
-            return Map.of("success", false, "message", e.getMessage());
+            return response(action,signature,Map.of("success", false, "message", e.getMessage()));
         }
     }
 
@@ -152,9 +191,23 @@ public class StoredValueInternalController {
      * 查询业务号是否存在成功的扣款资金记录（trade 悬挂单补偿前确认）。
      */
     @GetMapping("/balance/pay-exists")
-    public Map<String, Object> payExists(@RequestParam("bizNo") String bizNo) {
+    public Map<String, Object> payExists(@RequestParam("bizNo") String bizNo,@RequestHeader HttpHeaders headers) {
+        String action=BASE+"/balance/pay-exists";
+        String signature=authenticate(action,Map.of("bizNo",bizNo),headers);
         boolean exists = StringUtils.hasText(bizNo) && storedValueService.hasSuccessfulPay(bizNo);
-        return Map.of("exists", exists);
+        return response(action,signature,Map.of("exists", exists));
+    }
+
+    private String authenticate(String action,Map<String,?> body,HttpHeaders headers){
+        String signature=headers.getFirst(InternalFundsSigner.SIGNATURE_HEADER);
+        if(!InternalFundsSigner.verify(callbackSecret,action,body,headers.getFirst(InternalFundsSigner.TIMESTAMP_HEADER),signature)){
+            throw new BusinessException(ResultCode.FORBIDDEN,"储值资金请求认证失败");
+        }
+        return signature;
+    }
+
+    private Map<String,Object> response(String action,String signature,Map<String,?> body){
+        return InternalFundsSigner.signedResponse(callbackSecret,action,signature,body);
     }
 
     private String asString(Object v) {

@@ -70,6 +70,10 @@ public class SettlementRecord {
     private Long dividedAmount;
     /** 分账请求号（商户侧唯一，三方幂等键）。 */
     private String divideRequestId;
+    /** 提交渠道时冻结的原始请求明细，查询确认时使用。 */
+    private Long divideRequestedAmount;
+    private String divideReceiverNo;
+    private String divideMerchantNo;
     /** 易宝分账流水号。 */
     private String uniqueDivideNo;
     private LocalDateTime divideTime;

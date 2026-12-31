@@ -1,6 +1,7 @@
 package com.wuling.finance.divide;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.wuling.finance.entity.SettlementRecord;
 import com.wuling.finance.mapper.SettlementRecordMapper;
 import com.wuling.subject.onboard.MerchantOnboardService;
@@ -8,17 +9,26 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
+import com.wuling.finance.port.SignedYeepayFundsClient;
 import org.springframework.stereotype.Service;
 import org.springframework.web.client.RestClient;
 
+import java.nio.charset.StandardCharsets;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
+import java.util.LinkedHashMap;
+import java.util.HashSet;
+import java.util.Set;
+import java.util.UUID;
+import java.util.Comparator;
 import java.util.Map;
 
-import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.support.TransactionTemplate;
 /**
  * 订单分账编排。
  *
@@ -82,6 +92,11 @@ public class OrderDivideService {
     private final com.wuling.finance.yeepay.YeepayConfigReader yeepayConfigReader;
     /** 主体查询：判断某 subjectId 是否平台主体。 */
     private final com.wuling.subject.port.SubjectQueryPort subjectQueryPort;
+    private final TransactionTemplate claimTransaction;
+    private String callbackSecret;
+
+    @Value("${app.pay.callback-secret:}")
+    void setCallbackSecret(String secret) { this.callbackSecret=secret; }
 
     public OrderDivideService(SettlementRecordMapper settlementRecordMapper,
                               MerchantOnboardService onboardService,
@@ -93,7 +108,8 @@ public class OrderDivideService {
                               org.springframework.beans.factory.ObjectProvider<
                                       com.wuling.finance.port.PayoutAccountPort> payoutAccountPortProvider,
                               com.wuling.subject.port.SubjectQueryPort subjectQueryPort,
-                              com.wuling.finance.yeepay.YeepayConfigReader yeepayConfigReader) {
+                              com.wuling.finance.yeepay.YeepayConfigReader yeepayConfigReader,
+                              PlatformTransactionManager transactionManager) {
         this.settlementRecordMapper = settlementRecordMapper;
         this.onboardService = onboardService;
         this.serverInternalRestClient = internalRestClient;
@@ -105,6 +121,8 @@ public class OrderDivideService {
         this.payoutAccountPortProvider = payoutAccountPortProvider;
         this.yeepayConfigReader = yeepayConfigReader;
         this.subjectQueryPort = subjectQueryPort;
+        this.claimTransaction = new TransactionTemplate(transactionManager);
+        this.claimTransaction.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
         if (this.yeepayEnabled) {
             log.info("分账售后期冻结：holdDays={}（0 表示核销即分账）", this.holdDays);
             // 平台商商编缺失是阻塞项：没它平台份额分不出去，
@@ -140,8 +158,12 @@ public class OrderDivideService {
         List<SettlementRecord> records = settlementRecordMapper.selectList(
                 new LambdaQueryWrapper<SettlementRecord>()
                         .eq(SettlementRecord::getOrderId, orderId)
+                        .and(w -> w.eq(SettlementRecord::getFundChannel, SettlementRecord.CHANNEL_YEEPAY)
+                                .or().isNull(SettlementRecord::getFundChannel)
+                                .or().eq(SettlementRecord::getFundChannel, ""))
                         .in(SettlementRecord::getStatus,
                                 List.of(LedgerServiceConstants.SETTLED, LedgerServiceConstants.SETTLEABLE)));
+        records = confirmedYeepayRecords(records);
         if (records.isEmpty()) {
             return;
         }
@@ -149,115 +171,7 @@ public class OrderDivideService {
         // 清算门禁：易宝要求「清算成功后才能分账」，核销可能早于清算。
         // 未清算时只标记，等清算通知到达再触发（见 YeepayNotifyInternalController）。
         // 直接调 divide/apply 会撞 OPR21016「订单状态不支持分账」。
-        boolean notCleared = records.stream()
-                .anyMatch(r -> SettlementRecord.CHANNEL_YEEPAY.equals(r.getFundChannel())
-                        && !SettlementRecord.CLEARING_SUCCESS.equals(r.getClearingStatus()));
-        if (notCleared) {
-            for (SettlementRecord record : records) {
-                if (record.getAmount() != null && record.getAmount() > 0L && isDivisible(record)) {
-                    markPendingClearing(record);
-                }
-            }
-            log.info("订单未清算，分账延后至清算通知 orderNo={} 记录数={}", orderNo, records.size());
-            return;
-        }
-
-        // 售后期冻结：先标 HOLD，钱留在平台待分账账户
-        if (holdDays > 0) {
-            LocalDateTime holdUntil = LocalDateTime.now().plusDays(holdDays);
-            for (SettlementRecord record : records) {
-                if (record.getAmount() == null || record.getAmount() <= 0L) {
-                    continue;
-                }
-                if (isDivisible(record)) {
-                    markHold(record, holdUntil);
-                }
-            }
-            log.info("订单分账进入售后期冻结 orderNo={} 到期={} 记录数={}",
-                    orderNo, holdUntil, records.size());
-            return;
-        }
-
-        List<DivideItem> ready = new ArrayList<>();
-        for (SettlementRecord record : records) {
-            if (record.getAmount() == null || record.getAmount() <= 0L) {
-                continue;
-            }
-            if (isDivisible(record)) {
-                // 统一走 receiverMerchantNo：平台主体用平台商商编，经营者用子商户号
-                String merchantNo = receiverMerchantNo(record);
-                if (merchantNo == null || merchantNo.isBlank()) {
-                    // 未入驻：标记后等补分账
-                    markPendingOnboard(record);
-                    continue;
-                }
-                ready.add(new DivideItem(record, merchantNo));
-            }
-        }
-        if (ready.isEmpty()) {
-            return;
-        }
-
-        // 分账请求号：订单维度唯一，重试时复用（易宝按此幂等）
-        String divideRequestId = "DV" + orderNo;
-        List<Map<String, Object>> receivers = new ArrayList<>();
-        for (DivideItem item : ready) {
-            Map<String, Object> receiver = new HashMap<>();
-            receiver.put("ledgerNo", item.merchantNo);
-            receiver.put("amountFen", item.record.getAmount());
-            receiver.put("description", "订单结算");
-            receivers.add(receiver);
-        }
-
-        Map<String, Object> body = new HashMap<>();
-        body.put("orderId", orderNo);
-        // merchantNo（收款商户=平台商）不在此处传：由 trade-service 按配置补齐。
-        // 这里若传经营者子商户号会被易宝按「从子商户给自己分账」处理而失败。
-        body.put("divideRequestId", divideRequestId);
-        body.put("receivers", receivers);
-
-        // 先置 PROCESSING 再调接口：即便调用后进程崩溃，也不会被误判为未分账
-        for (DivideItem item : ready) {
-            updateDivideStatus(item.record, SettlementRecord.DIVIDE_PROCESSING,
-                    divideRequestId, 0L);
-        }
-
-        try {
-            @SuppressWarnings("unchecked")
-            Map<String, Object> result = serverInternalRestClient.post()
-                    .uri("/internal/yeepay/divide")
-                    .body(body)
-                    .retrieve()
-                    .body(Map.class);
-            boolean accepted = result != null && Boolean.TRUE.equals(result.get("accepted"));
-            String status = result == null ? null : String.valueOf(result.get("status"));
-            if (accepted) {
-                boolean success = "SUCCESS".equalsIgnoreCase(status);
-                // 先按 ledgerNo 建映射，供回写 divideDetailNo 使用
-                Map<String, String> detailNoByMerchant = parseDetailNos(result);
-                for (DivideItem item : ready) {
-                    updateDivideStatus(item.record,
-                            success ? SettlementRecord.DIVIDE_SUCCESS : SettlementRecord.DIVIDE_PROCESSING,
-                            divideRequestId,
-                            success ? item.record.getAmount() : 0L);
-                    if (success) {
-                        writeDivideDetailNo(item.record, detailNoByMerchant.get(item.merchantNo));
-                    }
-                }
-                log.info("订单分账已受理 orderNo={} 接收方数={} status={} 明细数={}",
-                        orderNo, ready.size(), status, detailNoByMerchant.size());
-            } else {
-                String failReason = result == null ? "分账服务无响应" : String.valueOf(result.get("failReason"));
-                for (DivideItem item : ready) {
-                    updateDivideStatus(item.record, SettlementRecord.DIVIDE_FAIL, divideRequestId, 0L);
-                }
-                log.warn("订单分账失败 orderNo={} reason={}", orderNo, failReason);
-            }
-        } catch (Exception e) {
-            // 网络异常：保持 PROCESSING，由补偿任务查询真实结果（不可直接置 FAIL，
-            // 因为请求可能已到达易宝并成功，置 FAIL 会导致重复分账）
-            log.error("订单分账调用异常 orderNo={} err={}", orderNo, e.getMessage());
-        }
+        divideRecords(records);
     }
 
     /**
@@ -272,6 +186,9 @@ public class OrderDivideService {
         List<SettlementRecord> pending = settlementRecordMapper.selectList(
                 new LambdaQueryWrapper<SettlementRecord>()
                         .eq(SettlementRecord::getSubjectId, subjectId)
+                        .and(w -> w.eq(SettlementRecord::getFundChannel, SettlementRecord.CHANNEL_YEEPAY)
+                                .or().isNull(SettlementRecord::getFundChannel)
+                                .or().eq(SettlementRecord::getFundChannel, ""))
                         .in(SettlementRecord::getDivideStatus,
                                 List.of(SettlementRecord.DIVIDE_PENDING_ONBOARD,
                                         SettlementRecord.DIVIDE_FAIL,
@@ -282,7 +199,7 @@ public class OrderDivideService {
         }
         // 滤掉仍在售后期内的 HOLD：入驻完成不该绕过售后期冻结，
         // 否则「入驻完成 → 立刻分账」会重新引入垫付风险。
-        List<SettlementRecord> releasable = pending.stream()
+        List<SettlementRecord> releasable = confirmedYeepayRecords(pending).stream()
                 .filter(r -> !isHoldActive(r))
                 .toList();
         if (releasable.isEmpty()) {
@@ -313,13 +230,13 @@ public class OrderDivideService {
      * 若入驻早已完成、只是分账调用当时失败（网络抖动 / 易宝限流），
      * 这笔钱会永久滞留，没有任何自动恢复路径。
      *
-     * <p><b>只扫这两类状态</b>：
+     * <p><b>重试时扫描这些可重试状态</b>：
      * <ul>
      *   <li>{@code FAIL}：明确失败，可安全重试；</li>
      *   <li>{@code PENDING_ONBOARD}：当时未入驻，现在可能已入驻。</li>
      * </ul>
-     * <b>刻意不碰 {@code PROCESSING}</b>：那是「已发出、结果未知」，
-     * 重发会造成重复分账，必须靠 {@code divide/query} 确认而不是重发。
+     * <b>重试流程不碰 {@code PROCESSING}</b>：那是「已发出、结果未知」，
+     * 重发会造成重复分账，由 reconcileProcessingDivides 调用 {@code divide/query} 确认。
      *
      * <p><b>按主体分组</b>：同一主体的多条记录可能属于不同订单，
      * 而不同订单可以并发；同订单必须一次分完（受分账次数上限约束），
@@ -333,76 +250,31 @@ public class OrderDivideService {
             return 0;
         }
         int cap = Math.max(1, Math.min(limit, 500));
-        List<SettlementRecord> candidates = new ArrayList<>();
-
-        // 1) FAIL / PENDING_ONBOARD：无条件重试
-        candidates.addAll(settlementRecordMapper.selectList(
+        // 所有可重试类别按最后处理时间共同排队。长期未入驻/失败的前 200 条不能饿死已清算、冻结到期的新任务。
+        List<SettlementRecord> candidates=settlementRecordMapper.selectList(
                 new LambdaQueryWrapper<SettlementRecord>()
-                        .in(SettlementRecord::getDivideStatus,
-                                List.of(SettlementRecord.DIVIDE_FAIL,
-                                        SettlementRecord.DIVIDE_PENDING_ONBOARD))
+                        .and(w -> w.eq(SettlementRecord::getFundChannel, SettlementRecord.CHANNEL_YEEPAY)
+                                .or().isNull(SettlementRecord::getFundChannel)
+                                .or().eq(SettlementRecord::getFundChannel, ""))
                         .isNotNull(SettlementRecord::getOrderId)
-                        .orderByAsc(SettlementRecord::getSettleDate)
-                        .last("limit " + cap)));
-
-        // 1b) PENDING_CLEARING：清算通知可能丢失，靠这里兜底
-        //     只挑已清算的（clearing_status=SUCCESS），未清算的扫了也分不了
-        if (candidates.size() < cap) {
-            candidates.addAll(settlementRecordMapper.selectList(
-                    new LambdaQueryWrapper<SettlementRecord>()
-                            .eq(SettlementRecord::getDivideStatus,
-                                    SettlementRecord.DIVIDE_PENDING_CLEARING)
-                            .eq(SettlementRecord::getClearingStatus,
-                                    SettlementRecord.CLEARING_SUCCESS)
-                            .isNotNull(SettlementRecord::getOrderId)
-                            .orderByAsc(SettlementRecord::getSettleDate)
-                            .last("limit " + (cap - candidates.size()))));
-        }
-
-        // 2) HOLD 已到期：售后期结束，释放并分账
-        if (candidates.size() < cap) {
-            candidates.addAll(settlementRecordMapper.selectList(
-                    new LambdaQueryWrapper<SettlementRecord>()
-                            .eq(SettlementRecord::getDivideStatus, SettlementRecord.DIVIDE_HOLD)
-                            .isNotNull(SettlementRecord::getDivideHoldUntil)
-                            .le(SettlementRecord::getDivideHoldUntil, LocalDateTime.now())
-                            .isNotNull(SettlementRecord::getOrderId)
-                            .orderByAsc(SettlementRecord::getSettleDate)
-                            .last("limit " + (cap - candidates.size()))));
-        }
-
-        // 3) NONE：历史漏分记录（易宝启用前核销 / V113 回填）。
-        //    必须限制 settle_date <= 昨天，避免与核销链路并发抢同一批记录；
-        //    且只挑「易宝渠道」的订单，否则会把微信收的钱也去分账（重复付钱）。
-        if (candidates.size() < cap) {
-            candidates.addAll(settlementRecordMapper.selectList(
-                    new LambdaQueryWrapper<SettlementRecord>()
-                            .and(w -> w.isNull(SettlementRecord::getDivideStatus)
-                                    .or().eq(SettlementRecord::getDivideStatus,
-                                            SettlementRecord.DIVIDE_NONE))
-                            .isNotNull(SettlementRecord::getOrderId)
-                            .le(SettlementRecord::getSettleDate, LocalDate.now().minusDays(1))
-                            .orderByAsc(SettlementRecord::getSettleDate)
-                            .last("limit " + (cap - candidates.size()))));
-        }
+                        .gt(SettlementRecord::getAmount,0L)
+                        .in(SettlementRecord::getStatus,List.of(LedgerServiceConstants.SETTLED,LedgerServiceConstants.SETTLEABLE))
+                        .and(w->w.in(SettlementRecord::getDivideStatus,List.of(SettlementRecord.DIVIDE_FAIL,SettlementRecord.DIVIDE_PENDING_ONBOARD,SettlementRecord.DIVIDE_PENDING_CLEARING))
+                                .or(g->g.eq(SettlementRecord::getDivideStatus,SettlementRecord.DIVIDE_HOLD).le(SettlementRecord::getDivideHoldUntil,LocalDateTime.now()))
+                                .or(g->g.and(h->h.isNull(SettlementRecord::getDivideStatus).or().eq(SettlementRecord::getDivideStatus,SettlementRecord.DIVIDE_NONE))
+                                        .le(SettlementRecord::getSettleDate,LocalDate.now().minusDays(1))))
+                        .orderByAsc(SettlementRecord::getUpdateTime).orderByAsc(SettlementRecord::getId).last("limit "+cap));
 
         if (candidates.isEmpty()) {
             return 0;
         }
         // 按订单聚合：同订单一次分完，避免撞易宝的分账次数上限
         Map<Long, List<SettlementRecord>> byOrder = new java.util.LinkedHashMap<>();
-        for (SettlementRecord record : candidates) {
+        for (SettlementRecord record : confirmedYeepayRecords(candidates)) {
             byOrder.computeIfAbsent(record.getOrderId(), k -> new ArrayList<>()).add(record);
         }
         int attempted = 0;
-        int skippedNone = 0;
         for (List<SettlementRecord> group : byOrder.values()) {
-            // DIVIDE_NONE 的记录需先确认订单是易宝收款渠道，
-            // 否则会把微信渠道的历史订单也拿去分账——那是重复付钱。
-            if (isAllNoneStatus(group) && !isYeepayOrder(group.get(0).getOrderNo())) {
-                skippedNone++;
-                continue;
-            }
             try {
                 divideRecords(group);
                 attempted++;
@@ -412,8 +284,12 @@ public class OrderDivideService {
                         group.get(0).getOrderId(), e.getMessage());
             }
         }
-        log.info("分账重试任务完成 候选记录={} 涉及订单={} 尝试={} 跳过非易宝={}",
-                candidates.size(), byOrder.size(), attempted, skippedNone);
+        for(SettlementRecord candidate:candidates) {
+            // 只调整未领取任务的排队时间，已提交请求由 PROCESSING 原号查询任务管理。
+            paymentChannelJdbcTemplate.update("update settlement_record set update_time=current_timestamp where id=? and (divide_status is null or divide_status in ('NONE','FAIL','PENDING_ONBOARD','PENDING_CLEARING','HOLD'))",candidate.getId());
+        }
+        log.info("分账重试任务完成 候选记录={} 易宝订单={} 尝试={} ",
+                candidates.size(), byOrder.size(), attempted);
         return attempted;
     }
 
@@ -430,36 +306,12 @@ public class OrderDivideService {
      *
      * @param orderNo 商户订单号
      */
-    @Transactional(rollbackFor = Exception.class)
     public void onClearingSuccess(String orderNo) {
-        if (orderNo == null || orderNo.isBlank()) {
-            return;
-        }
-        List<SettlementRecord> records = settlementRecordMapper.selectList(
-                new LambdaQueryWrapper<SettlementRecord>()
-                        .eq(SettlementRecord::getOrderNo, orderNo));
-        if (records.isEmpty()) {
-            log.warn("清算通知找不到结算记录 orderNo={}", orderNo);
-            return;
-        }
-
-        // 1) 置清算成功
-        for (SettlementRecord record : records) {
-            if (!SettlementRecord.CLEARING_SUCCESS.equals(record.getClearingStatus())) {
-                SettlementRecord patch = new SettlementRecord();
-                patch.setId(record.getId());
-                patch.setClearingStatus(SettlementRecord.CLEARING_SUCCESS);
-                settlementRecordMapper.updateById(patch);
-                record.setClearingStatus(SettlementRecord.CLEARING_SUCCESS);
-            }
-        }
-        log.info("订单清算完成，触发分账 orderNo={} 记录数={}", orderNo, records.size());
-
-        // 2) 触发分账（未清算时被门禁拦下的那些记录现在可以走了）
-        Long orderId = records.get(0).getOrderId();
-        if (orderId != null) {
-            divideForOrder(orderId, orderNo);
-        }
+        if (orderNo == null || orderNo.isBlank()) return;
+        // 回调可能早于核销，或者本地转发重复/丢失。回调只是唤醒：所有资金释放以原支付查单证据为准。
+        List<SettlementRecord> records=confirmedYeepayRecords(settlementRecordMapper.selectList(
+                new LambdaQueryWrapper<SettlementRecord>().eq(SettlementRecord::getOrderNo,orderNo)));
+        if (!records.isEmpty()) divideRecords(records);
     }
 
     /**
@@ -500,12 +352,6 @@ public class OrderDivideService {
         return missing;
     }
 
-    /** 该批记录是否全部处于 NONE/null 状态（需额外校验渠道）。 */
-    private boolean isAllNoneStatus(List<SettlementRecord> records) {
-        return records.stream().allMatch(r -> r.getDivideStatus() == null
-                || SettlementRecord.DIVIDE_NONE.equals(r.getDivideStatus()));
-    }
-
     /**
      * 收款方是否已绑定结算卡。
      *
@@ -541,7 +387,8 @@ public class OrderDivideService {
         try {
             Integer count = paymentChannelJdbcTemplate.queryForObject(
                     "select count(*) from payment "
-                            + "where order_no = ? and UPPER(channel) = 'YEEPAY' and deleted = 0",
+                            + "where order_no = ? and UPPER(channel) = 'YEEPAY' and deleted = 0 "
+                            + "and standard_status in ('PAID','REFUNDING','REFUNDED') and (biz_type='ORDER' or biz_type is null)",
                     Integer.class, orderNo);
             return count != null && count > 0;
         } catch (Exception e) {
@@ -556,80 +403,479 @@ public class OrderDivideService {
      *
      * <p>抽出来是为了让核销链路与补分账链路共用同一段逻辑。
      */
+    private List<SettlementRecord> confirmedYeepayRecords(List<SettlementRecord> records) {
+        Map<String, Boolean> legacyProof = new HashMap<>();
+        return records.stream().filter(record -> {
+            String channel = record.getFundChannel();
+            if (channel != null && !channel.isBlank()) return SettlementRecord.CHANNEL_YEEPAY.equalsIgnoreCase(channel);
+            // 仅历史缺失渠道标签的记录允许回查真实已支付的易宝交易作为证明。
+            String orderNo = resolveOrderNo(record);
+            return orderNo != null && legacyProof.computeIfAbsent(orderNo, this::isYeepayOrder);
+        }).toList();
+    }
+
+    private boolean isSettled(SettlementRecord record) {
+        return LedgerServiceConstants.SETTLED.equals(record.getStatus()) || LedgerServiceConstants.SETTLEABLE.equals(record.getStatus());
+    }
+
+    private boolean clearingReady(SettlementRecord record) {
+        return SettlementRecord.CLEARING_SUCCESS.equals(record.getClearingStatus());
+    }
+
     private void divideRecords(List<SettlementRecord> records) {
-        if (records.isEmpty()) {
-            return;
-        }
+        records = confirmedYeepayRecords(records);
+        if (records.isEmpty()) return;
         String orderNo = resolveOrderNo(records.get(0));
-        if (orderNo == null) {
-            // 拿不到订单号就无法构造分账请求。记 warn 跳过本单，
-            // 不阻塞同批其他订单——单笔数据异常不该拖垮整个补分账。
-            log.warn("补分账跳过：订单号缺失 recordId={} orderId={}",
-                    records.get(0).getId(), records.get(0).getOrderId());
-            return;
+        if (orderNo == null) return;
+        if (records.stream().anyMatch(r->isSettled(r) && isDivisible(r) && r.getAmount()!=null && r.getAmount()>0L && !clearingReady(r))) {
+            if (!verifyAndMarkClearing(orderNo,records)) {
+                for(SettlementRecord record:records) if (isDivisible(record) && !clearingReady(record)) markPendingClearing(record);
+                return;
+            }
         }
-        String divideRequestId = "DV" + orderNo;
-        List<Map<String, Object>> receivers = new ArrayList<>();
-        long total = 0L;
+        Map<String, List<DivideItem>> priorRequests = new LinkedHashMap<>();
+        List<DivideItem> fresh = new ArrayList<>();
         for (SettlementRecord record : records) {
-            if (record.getAmount() == null || record.getAmount() <= 0L) {
+            if (!isSettled(record) || !isDivisible(record) || record.getAmount() == null || record.getAmount() <= 0L) continue;
+            // 订单分账触发丢失、重复清算回调、历史重试，都不能绕过或重新延长原售后冻结到期日。
+            if (holdDays>0) {
+                LocalDateTime holdUntil=record.getDivideHoldUntil();
+                if (holdUntil==null) holdUntil=(record.getCreateTime()!=null?record.getCreateTime()
+                        :record.getSettleDate()!=null?record.getSettleDate().atStartOfDay():LocalDateTime.now()).plusDays(holdDays);
+                if (holdUntil.isAfter(LocalDateTime.now())) { markHold(record,holdUntil);continue; }
+            }
+            if (!clearingReady(record)) {
+                markPendingClearing(record);
                 continue;
             }
-            // 按每条记录自己的 subjectId 解析接收方，
-            // 不能用「第一条的商户号」套全批——同订单可能涉及多个主体。
             String receiverNo = receiverMerchantNo(record);
-            if (receiverNo == null) {
-                log.warn("补分账跳过单条：接收方未入驻 recordId={} subjectId={}",
-                        record.getId(), record.getSubjectId());
+            if (receiverNo == null || receiverNo.isBlank()) {
+                markPendingOnboard(record);
                 continue;
             }
-            // 入驻已完成但未绑结算卡：仍然分账（钱进子商户待结算账户），
-            // 但记 warn 便于运营跟进——否则经营者「看得到钱却提不出」且查不到原因。
-            // 平台主体例外：它不需要结算卡，份额直接进平台资金账户。
             if (!isPlatformSubject(record.getSubjectId()) && !hasSettleCard(record.getSubjectId())) {
-                log.warn("分账收款方尚未绑定结算卡，资金将滞留在子商户待结算账户 "
-                                + "subjectId={} orderNo={} amount={}",
+                log.warn("分账收款方尚未绑定结算卡 subjectId={} orderNo={} amount={}",
                         record.getSubjectId(), orderNo, record.getAmount());
             }
-            Map<String, Object> receiver = new HashMap<>();
-            receiver.put("ledgerNo", receiverNo);
-            receiver.put("amountFen", record.getAmount());
-            receiver.put("description", "订单结算补分");
-            receivers.add(receiver);
-            total += record.getAmount();
+            DivideItem item = new DivideItem(record, receiverNo);
+            String previous = record.getDivideRequestId();
+            if (previous == null || previous.isBlank()) fresh.add(item);
+            else priorRequests.computeIfAbsent(previous, key -> new ArrayList<>()).add(item);
         }
-        if (receivers.isEmpty()) {
-            return;
+        for (Map.Entry<String, List<DivideItem>> previous : priorRequests.entrySet()) {
+            dispatchDivide(orderNo, previous.getValue(), previous.getKey(), true);
         }
-        Map<String, Object> body = new HashMap<>();
-        body.put("orderId", orderNo);
-        // merchantNo（收款商户=平台商）由 trade-service 按配置补齐，此处不传。
-        body.put("divideRequestId", divideRequestId);
-        body.put("receivers", receivers);
+        if (!fresh.isEmpty()) dispatchDivide(orderNo, fresh, stableRequestId(orderNo, fresh), false);
+    }
+
+    private record ClearingProof(String merchant,long available) { }
+
+    private ClearingProof clearingProof(String orderNo,List<SettlementRecord> records) {
         try {
-            @SuppressWarnings("unchecked")
-            Map<String, Object> result = serverInternalRestClient.post()
-                    .uri("/internal/yeepay/divide")
-                    .body(body)
-                    .retrieve()
-                    .body(Map.class);
-            boolean accepted = result != null && Boolean.TRUE.equals(result.get("accepted"));
-            String status = result == null ? null : String.valueOf(result.get("status"));
-            boolean success = accepted && "SUCCESS".equalsIgnoreCase(status);
-            for (SettlementRecord record : records) {
-                updateDivideStatus(record,
-                        success ? SettlementRecord.DIVIDE_SUCCESS
-                                : accepted ? SettlementRecord.DIVIDE_PROCESSING
-                                : SettlementRecord.DIVIDE_FAIL,
-                        divideRequestId,
-                        success ? record.getAmount() : 0L);
-            }
-            if (success) {
-                log.info("补分账成功 orderNo={} 金额={}分", orderNo, total);
-            }
-        } catch (Exception e) {
-            log.error("补分账调用异常 orderNo={} err={}", orderNo, e.getMessage());
+            List<Map<String,Object>> paid=paymentChannelJdbcTemplate.queryForList("select channel,fund_merchant_no,transaction_id,amount from payment where order_no=? "
+                    + "and deleted=0 and (biz_type='ORDER' or biz_type is null) and standard_status in ('PAID','REFUNDING','REFUNDED') order by id desc limit 2",orderNo);
+            if (paid.size()!=1 || !"YEEPAY".equalsIgnoreCase(String.valueOf(paid.get(0).get("channel")))) return null;
+            var payment=paid.get(0);
+            if (!(payment.get("fund_merchant_no") instanceof String merchant) || merchant.isBlank()
+                    || !(payment.get("transaction_id") instanceof String transaction) || transaction.isBlank()
+                    || !(payment.get("amount") instanceof Number number) || number.longValue()<=0L) return null;
+            if (records.stream().anyMatch(r->r.getDivideMerchantNo()!=null && !r.getDivideMerchantNo().isBlank() && !merchant.equals(r.getDivideMerchantNo()))) return null;
+            long amount=number.longValue();
+            Map<String,Object> result=SignedYeepayFundsClient.post(serverInternalRestClient,callbackSecret,"/internal/yeepay/order/clearing/query",
+                    Map.of("orderNo",orderNo,"merchantNo",merchant,"transactionId",transaction,"amount",amount));
+            if (!Boolean.TRUE.equals(result.get("confirmed")) || !orderNo.equals(result.get("orderNo")) || !merchant.equals(result.get("merchantNo"))
+                    || !transaction.equals(result.get("transactionId")) || !Long.valueOf(amount).equals(exactFen(result.get("amount")))) return null;
+            Long available=exactFen(result.get("availableAmount"));
+            return available!=null && available>=0 && available<=amount ? new ClearingProof(merchant,available):null;
+        } catch (RuntimeException e) {
+            log.warn("订单原支付清算证据暂未核实 orderNo={}",orderNo);
+            return null;
         }
+    }
+
+    private Long exactFen(Object value) {
+        try { return value==null?null:new java.math.BigDecimal(value.toString()).longValueExact(); }
+        catch (ArithmeticException | NumberFormatException e) { return null; }
+    }
+
+    private boolean verifyAndMarkClearing(String orderNo,List<SettlementRecord> records) {
+        ClearingProof proof=clearingProof(orderNo,records);
+        if (proof==null) return false;
+        return Boolean.TRUE.equals(claimTransaction.execute(transaction -> {
+            for (SettlementRecord record:records) {
+                if (clearingReady(record)) continue;
+                SettlementRecord patch=new SettlementRecord();
+                patch.setClearingStatus(SettlementRecord.CLEARING_SUCCESS);
+                LambdaUpdateWrapper<SettlementRecord> condition=new LambdaUpdateWrapper<SettlementRecord>()
+                        .eq(SettlementRecord::getId,record.getId())
+                        .and(w->w.isNull(SettlementRecord::getDivideMerchantNo).or().eq(SettlementRecord::getDivideMerchantNo,"").or().eq(SettlementRecord::getDivideMerchantNo,proof.merchant()));
+                if (settlementRecordMapper.update(patch,condition)!=1) throw new IllegalStateException("原清算证据更新失败");
+                record.setClearingStatus(SettlementRecord.CLEARING_SUCCESS);
+            }
+            return true;
+        }));
+    }
+
+    /** 不同接收记录集合拥有不同幂等号；顺序变化不改变请求号。 */
+    private String stableRequestId(String orderNo, List<DivideItem> items) {
+        StringBuilder fingerprint = new StringBuilder(orderNo);
+        items.stream().sorted(Comparator.comparing(item -> item.record().getId())).forEach(item ->
+                fingerprint.append('|').append(item.record().getId()).append(':')
+                        .append(item.merchantNo()).append(':').append(item.record().getAmount()));
+        // DV2 合并相同接收商编；历史 DV 幂等号仍按原逐记录明细处理。
+        return "DV2" + UUID.nameUUIDFromBytes(fingerprint.toString().getBytes(StandardCharsets.UTF_8))
+                .toString().replace("-", "");
+    }
+
+    private boolean aggregatedRequest(String requestId) { return requestId!=null && requestId.length()==35 && requestId.startsWith("DV2"); }
+
+    /** 在数据库短事务领取完整请求集合；外部调用放在事务之外。 */
+    private boolean claimDivide(List<DivideItem> items, String requestId, String merchantNo, boolean retryExisting) {
+        try {
+            return Boolean.TRUE.equals(claimTransaction.execute(transaction -> {
+                Long orderId = items.get(0).record().getOrderId();
+                var order=paymentChannelJdbcTemplate.queryForList("select status,refund_status from orders where id=? and deleted=0 for update",orderId);
+                if (order.size()!=1 || List.of("CANCELED","REFUNDED").contains(order.get(0).get("status")) || "PENDING".equalsIgnoreCase(String.valueOf(order.get(0).get("refund_status")))) return false;
+                Long pendingRefund=paymentChannelJdbcTemplate.queryForObject("select count(*) from refund r join orders o on o.id=r.order_id "
+                        + "where r.order_id=? and r.deleted=0 and (r.status='REFUNDING' or (r.status='SUCCESS' and exists(select 1 from split_snapshot s "
+                        + "join funding_hardening_cutover c on c.id=1 where s.order_id=r.order_id and s.deleted=0 "
+                        + "and ((o.funding_settlement_paid is not null and not exists(select 1 from fund_settlement_included_refund i where i.order_id=o.id and i.refund_no=r.refund_no)) "
+                        + "or (o.funding_settlement_paid is null and r.complete_time>=s.create_time and ((s.promotion_rule_version is not null and r.id>coalesce(o.promotion_settlement_refund_max_id,0)) "
+                        + "or (s.promotion_rule_version is null and r.complete_time>=c.order_refund_effective_time)))) "
+                        + "and ((s.promotion_rule_version is not null and not exists(select 1 from promotion_refund_posting p where p.refund_no=r.refund_no)) "
+                        + "or (s.promotion_rule_version is null and not exists(select 1 from fund_order_refund_target t where t.refund_no=r.refund_no))))))",Long.class,orderId);
+                if (pendingRefund==null || pendingRefund>0L) return false;
+                Long conflict=paymentChannelJdbcTemplate.queryForObject("select count(*) from refund_dispatch_history where order_no=? and review_status='CONFLICT'",Long.class,resolveOrderNo(items.get(0).record()));
+                if (conflict==null || conflict>0L) return false;
+                List<SettlementRecord> locked = settlementRecordMapper.selectByOrderIdForUpdate(orderId);
+                Map<Long, SettlementRecord> byId = new HashMap<>();
+                Set<Long> existingRequestIds = new HashSet<>();
+                Set<Long> requestedIds = new HashSet<>();
+                for (SettlementRecord row : locked) {
+                    byId.put(row.getId(), row);
+                    if (requestId.equals(row.getDivideRequestId())) existingRequestIds.add(row.getId());
+                    if (SettlementRecord.DIVIDE_PROCESSING.equals(row.getDivideStatus()) || "REVIEW".equals(row.getDivideStatus())) return false;
+                }
+                for (DivideItem item : items) {
+                    SettlementRecord row = byId.get(item.record().getId());
+                    if (row == null || !isSettled(row) || !isDivisible(row) || !clearingReady(row)
+                            || !java.util.Objects.equals(row.getAmount(), item.record().getAmount())
+                            || !java.util.Objects.equals(row.getSubjectId(), item.record().getSubjectId())
+                            || !java.util.Objects.equals(row.getFundChannel(), item.record().getFundChannel())
+                            || !java.util.Objects.equals(row.getDivideRequestId(), item.record().getDivideRequestId())) return false;
+                    if (row.getDivideMerchantNo() != null && !merchantNo.equals(row.getDivideMerchantNo())) return false;
+                    if (retryExisting && (row.getDivideRequestedAmount()==null || row.getDivideMerchantNo()==null || row.getDivideReceiverNo()==null)) return false;
+                    if (row.getDivideRequestedAmount() != null
+                            && (!row.getDivideRequestedAmount().equals(row.getAmount())
+                            || !merchantNo.equals(row.getDivideMerchantNo())
+                            || !item.merchantNo().equals(row.getDivideReceiverNo()))) return false;
+                    requestedIds.add(row.getId());
+                }
+                // 历史请求号只能完整重试其原成员集合，禁止用相同号发送不同接收者。
+                if (retryExisting && !existingRequestIds.equals(requestedIds)) {
+                    log.warn("历史分账请求集合不完整，拒绝变更旧幂等号 requestId={} expected={} ready={}", requestId, existingRequestIds, requestedIds);
+                    return false;
+                }
+                if (!retryExisting && !existingRequestIds.isEmpty()) return false;
+                for (DivideItem item : items) {
+                    SettlementRecord change = new SettlementRecord();
+                    change.setId(item.record().getId());
+                    change.setDivideStatus(SettlementRecord.DIVIDE_PROCESSING);
+                    change.setDivideRequestId(requestId);
+                    change.setDivideRequestedAmount(item.record().getAmount());
+                    change.setDivideMerchantNo(merchantNo);
+                    change.setDivideReceiverNo(item.merchantNo());
+                    if (settlementRecordMapper.updateById(change) != 1) throw new IllegalStateException("分账领取失败 recordId=" + change.getId());
+                }
+                return true;
+            }));
+        } catch (Exception e) {
+            log.warn("分账批次领取未完成 requestId={} err={}", requestId, e.getMessage());
+            return false;
+        }
+    }
+
+    private void dispatchDivide(String orderNo, List<DivideItem> items, String requestId, boolean retryExisting) {
+        if (items.isEmpty()) return;
+        // 新格式的请求号与请求明细都按记录 ID 排序，重试时保持完整请求稳定。
+        // 已有的旧格式请求号继续使用原集合，避免改变历史幂等语义。
+        String stable=stableRequestId(orderNo,items);
+        if (!retryExisting || requestId.equals(stable) || requestId.equals("DV"+stable.substring(3))) {
+            items = items.stream().sorted(Comparator.comparing(item -> item.record().getId())).toList();
+        }
+        String merchantNo = originalMerchantNo(orderNo, items);
+        if (merchantNo == null || !merchantNo.equals(yeepayConfigReader.platformMerchantNo())) return;
+        ClearingProof proof=clearingProof(orderNo,items.stream().map(DivideItem::record).toList());
+        long total=items.stream().mapToLong(item->item.record().getAmount()).sum();
+        if (proof==null || !merchantNo.equals(proof.merchant()) || proof.available()<total || !claimDivide(items,requestId,merchantNo,retryExisting)) return;
+        List<Map<String, Object>> receivers = new ArrayList<>();
+        boolean aggregate=aggregatedRequest(requestId);
+        Map<String,Long> grouped=new LinkedHashMap<>();
+        for(DivideItem item:items) grouped.merge(item.merchantNo(),item.record().getAmount(),Math::addExact);
+        if (aggregate) grouped.forEach((receiver,amount)->receivers.add(Map.of("ledgerNo",receiver,"amountFen",amount,"description","订单结算")));
+        else for (DivideItem item : items) receivers.add(Map.of("ledgerNo", item.merchantNo(), "amountFen", item.record().getAmount(), "description", "订单结算"));
+        Map<String, Object> body = Map.of("orderId", orderNo, "merchantNo", merchantNo,
+                "divideRequestId", requestId, "receivers", receivers);
+        try {
+            Map<String, Object> result = SignedYeepayFundsClient.post(serverInternalRestClient,callbackSecret,"/internal/yeepay/divide",body);
+            boolean accepted = result != null && Boolean.TRUE.equals(result.get("accepted"));
+            if (result == null) return;
+            String status=String.valueOf(result.get("status"));
+            List<ReceiverAmount> expectedReceivers=receivers.stream().map(r->new ReceiverAmount((String)r.get("ledgerNo"),((Number)r.get("amountFen")).longValue())).toList();
+            boolean completeProof=completeBatchProof(result,expectedReceivers,status);
+            boolean success = accepted && "SUCCESS".equals(status) && completeProof;
+            boolean failure="FAIL".equals(status) && completeProof;
+            for (DivideItem item : items) {
+                // 仅更新本次真实发送的接收记录；未入驻、未清算、非易宝等记录不得被标成成功。
+                long expected=aggregate?grouped.get(item.merchantNo()):item.record().getAmount();
+                String detailNo = success ? matchedDetail(result, item.merchantNo(),expected) : null;
+                long sameReceiver = items.stream().filter(i -> i.merchantNo().equals(item.merchantNo())
+                        && i.record().getAmount().equals(item.record().getAmount())).count();
+                if (detailNo != null && (aggregate || sameReceiver == 1)) {
+                    confirmDivide(item.record(), requestId, item.record().getAmount(), detailNo, result);
+                } else if (failure && matchedFailure(result,item.merchantNo(),expected)) {
+                    markDivideFailed(item.record(), requestId);
+                }
+            }
+            log.info("订单分账请求结果 orderNo={} requestId={} 接收方数={} accepted={} success={}",
+                    orderNo, requestId, items.size(), accepted, success);
+        } catch (Exception e) {
+            // 网络异常保持 PROCESSING；不能换号重发结果未知的真实资金请求。
+            log.error("订单分账调用异常 orderNo={} requestId={} err={}", orderNo, requestId, e.getMessage());
+        }
+    }
+
+    private String originalMerchantNo(String orderNo, List<DivideItem> items) {
+        java.util.Set<String> saved = new java.util.HashSet<>();
+        for (DivideItem item : items) {
+            String merchant = item.record().getDivideMerchantNo();
+            if (merchant != null && !merchant.isBlank()) saved.add(merchant);
+        }
+        if (saved.size() > 1) return null;
+        List<String> payments = paymentChannelJdbcTemplate.queryForList("select case when UPPER(channel)='YEEPAY' and transaction_id is not null and transaction_id<>'' then fund_merchant_no else null end fund_merchant_no from payment where order_no=? "
+                + "and deleted=0 and (biz_type='ORDER' or biz_type is null) "
+                + "and standard_status in ('PAID','REFUNDING','REFUNDED') order by id desc limit 2", String.class, orderNo);
+        if (payments.size() > 1) return null;
+        String paid = payments.isEmpty() ? null : payments.get(0);
+        if (paid != null && !paid.isBlank() && !saved.isEmpty() && !saved.contains(paid)) return null;
+        if (paid != null && !paid.isBlank()) return paid;
+        // 历史明确提交过的请求可用其原商编，未知来源的未分账订单待核实。
+        return payments.isEmpty() && saved.size() == 1 && items.stream().allMatch(item -> saved.contains(item.record().getDivideMerchantNo())
+                && item.record().getDivideRequestId()!=null && !item.record().getDivideRequestId().isBlank())
+                ? saved.iterator().next() : null;
+    }
+
+    /** 结果未知时仅查单，按原请求接收方、金额和明细号确认成功。 */
+    public int reconcileProcessingDivides(int limit) {
+        if (!yeepayEnabled) return 0;
+        List<SettlementRecord> pending = settlementRecordMapper.selectList(new LambdaQueryWrapper<SettlementRecord>()
+                .eq(SettlementRecord::getDivideStatus, SettlementRecord.DIVIDE_PROCESSING)
+                .orderByAsc(SettlementRecord::getUpdateTime).orderByAsc(SettlementRecord::getId).last("limit " + Math.max(1, Math.min(limit, 500))));
+        Set<String> visited = new HashSet<>();
+        int confirmed = 0;
+        for (SettlementRecord row : pending) {
+            if (row.getDivideRequestId()==null || row.getDivideRequestId().isBlank() || row.getDivideMerchantNo()==null || row.getDivideMerchantNo().isBlank()
+                    || row.getDivideRequestedAmount()==null || row.getDivideReceiverNo()==null) {
+                transitionReview(row,false);
+                continue;
+            }
+            if (!visited.add(row.getOrderId()+":"+row.getDivideRequestId())) continue;
+            String orderNo = resolveOrderNo(row);
+            if (orderNo == null) {transitionReview(row,false);continue;}
+            try {
+                Map<String,Object> result = SignedYeepayFundsClient.post(serverInternalRestClient,callbackSecret,"/internal/yeepay/divide/query",
+                        Map.of("orderId", orderNo, "merchantNo", row.getDivideMerchantNo(),"divideRequestId", row.getDivideRequestId()));
+                if (result == null || !Boolean.TRUE.equals(result.get("supported"))) continue;
+                List<SettlementRecord> batch = settlementRecordMapper.selectList(new LambdaQueryWrapper<SettlementRecord>()
+                        .eq(SettlementRecord::getOrderId, row.getOrderId())
+                        .eq(SettlementRecord::getDivideRequestId, row.getDivideRequestId()));
+                if (!completeBatchProof(result,expectedReceivers(batch,aggregatedRequest(row.getDivideRequestId()),row.getDivideMerchantNo()),String.valueOf(result.get("status")))) continue;
+                for (SettlementRecord record : batch) {
+                    if (!SettlementRecord.DIVIDE_PROCESSING.equals(record.getDivideStatus())
+                            || !row.getDivideMerchantNo().equals(record.getDivideMerchantNo())
+                            || record.getDivideReceiverNo() == null || record.getDivideRequestedAmount() == null) continue;
+                    if ("SUCCESS".equals(result.get("status"))) {
+                        boolean aggregate=aggregatedRequest(row.getDivideRequestId());
+                        Long expected=expectedReceiverAmount(batch,record,aggregate);
+                        if (expected==null) continue;
+                        String detailNo = matchedDetail(result, record.getDivideReceiverNo(), expected);
+                        long sameReceiver = batch.stream().filter(r -> java.util.Objects.equals(r.getDivideReceiverNo(),record.getDivideReceiverNo())
+                                && java.util.Objects.equals(r.getDivideRequestedAmount(),record.getDivideRequestedAmount())).count();
+                        if (detailNo != null && (aggregate || sameReceiver==1) && confirmDivide(record,row.getDivideRequestId(),
+                                record.getDivideRequestedAmount(),detailNo,result)) confirmed++;
+                    } else if ("FAIL".equals(result.get("status")) && matchedFailure(result,record.getDivideReceiverNo(),expectedReceiverAmount(batch,record,aggregatedRequest(row.getDivideRequestId())))) {
+                        markDivideFailed(record, row.getDivideRequestId());
+                    }
+                }
+            } catch (Exception e) {
+                log.warn("分账查单未确认 requestId={} err={}",row.getDivideRequestId(),e.getMessage());
+            } finally {
+                // 未核证的旧请求排到队尾，后续订单也能获得查单机会。
+                paymentChannelJdbcTemplate.update("update settlement_record set update_time=current_timestamp where order_id=? and divide_request_id=? and divide_status='PROCESSING'",row.getOrderId(),row.getDivideRequestId());
+            }
+        }
+        return confirmed;
+    }
+
+    /** 已确认直付分账按原商编和原请求号低频复核。反转仅冻结既有凭证，绝不补发。 */
+    public int reconcileConfirmedDivides(int limit) {
+        if (!yeepayEnabled) return 0;
+        LocalDateTime cutoff=LocalDateTime.now().minusHours(24);
+        List<SettlementRecord> due=settlementRecordMapper.selectList(new LambdaQueryWrapper<SettlementRecord>()
+                .in(SettlementRecord::getDivideStatus,List.of(SettlementRecord.DIVIDE_SUCCESS,"REVIEW"))
+                .gt(SettlementRecord::getAmount,0L)
+                .in(SettlementRecord::getStatus,List.of(LedgerServiceConstants.SETTLED,LedgerServiceConstants.SETTLEABLE))
+                .le(SettlementRecord::getUpdateTime,cutoff)
+                .orderByAsc(SettlementRecord::getUpdateTime).orderByAsc(SettlementRecord::getId)
+                .last("limit "+Math.max(1,Math.min(limit,500))));
+        Set<String> visited=new HashSet<>();
+        int reviewed=0;
+        for(SettlementRecord row:due) {
+            if (row.getDivideRequestId()==null || row.getDivideRequestId().isBlank() || row.getDivideMerchantNo()==null || row.getDivideMerchantNo().isBlank()
+                    || row.getDivideRequestedAmount()==null || row.getDivideReceiverNo()==null || row.getYeepayDivideDetailNo()==null) {
+                reviewed+=transitionReview(row,false);
+                paymentChannelJdbcTemplate.update("update settlement_record set update_time=current_timestamp where id=? and divide_status='REVIEW'",row.getId());
+                continue;
+            }
+            if (!visited.add(row.getOrderId()+":"+row.getDivideRequestId())) continue;
+            // 同原请求的复查以持久更新时间 CAS 领取，多个调度实例不能同时拿历史快照互相覆盖。
+            int claimed=paymentChannelJdbcTemplate.update("update settlement_record set update_time=current_timestamp where order_id=? and divide_request_id=? and divide_status in ('SUCCESS','REVIEW') and update_time<=?",row.getOrderId(),row.getDivideRequestId(),cutoff);
+            if (claimed<=0) continue;
+            String orderNo=resolveOrderNo(row);
+            if (orderNo==null) {
+                reviewed+=transitionReview(row,false);
+                paymentChannelJdbcTemplate.update("update settlement_record set update_time=current_timestamp where id=? and divide_status='REVIEW'",row.getId());
+                continue;
+            }
+            try {
+                Map<String,Object> result=SignedYeepayFundsClient.post(serverInternalRestClient,callbackSecret,"/internal/yeepay/divide/query",
+                        Map.of("orderId",orderNo,"merchantNo",row.getDivideMerchantNo(),"divideRequestId",row.getDivideRequestId()));
+                if (result==null || !Boolean.TRUE.equals(result.get("supported"))) continue;
+                String status=String.valueOf(result.get("status"));
+                if (!List.of("SUCCESS","FAIL","NOT_FOUND").contains(status)) continue;
+                List<SettlementRecord> batch=settlementRecordMapper.selectList(new LambdaQueryWrapper<SettlementRecord>()
+                        .eq(SettlementRecord::getOrderId,row.getOrderId()).eq(SettlementRecord::getDivideRequestId,row.getDivideRequestId()));
+                boolean validBatch=completeBatchProof(result,expectedReceivers(batch,aggregatedRequest(row.getDivideRequestId()),row.getDivideMerchantNo()),status);
+                for(SettlementRecord record:batch) {
+                    if (!List.of(SettlementRecord.DIVIDE_SUCCESS,"REVIEW").contains(record.getDivideStatus()) || record.getAmount()==null || record.getAmount()<=0L
+                            || !row.getDivideMerchantNo().equals(record.getDivideMerchantNo())) continue;
+                    boolean aggregate=aggregatedRequest(row.getDivideRequestId());
+                    Long expected=expectedReceiverAmount(batch,record,aggregate);
+                    long duplicates=batch.stream().filter(r->java.util.Objects.equals(r.getDivideReceiverNo(),record.getDivideReceiverNo())
+                            && java.util.Objects.equals(r.getDivideRequestedAmount(),record.getDivideRequestedAmount())).count();
+                    String detail=validBatch && "SUCCESS".equals(status) && expected!=null && record.getDivideReceiverNo()!=null && (aggregate || duplicates==1)
+                            ? matchedDetail(result,record.getDivideReceiverNo(),expected):null;
+                    boolean matched=detail!=null && detail.equals(record.getYeepayDivideDetailNo()) && record.getDivideRequestedAmount()!=null
+                            && record.getDivideRequestedAmount().equals(record.getDividedAmount())
+                            && (record.getUniqueDivideNo()==null || !(result.get("uniqueDivideNo") instanceof String no) || record.getUniqueDivideNo().equals(no));
+                    if (!matched || "REVIEW".equals(record.getDivideStatus())) reviewed+=transitionReview(record,matched);
+                }
+            } catch(Exception e) {
+                log.warn("直付历史分账查证待处理 requestId={}",row.getDivideRequestId(),e);
+            } finally {
+                paymentChannelJdbcTemplate.update("update settlement_record set update_time=current_timestamp where order_id=? and divide_request_id=? and divide_status in ('SUCCESS','REVIEW')",row.getOrderId(),row.getDivideRequestId());
+            }
+        }
+        return reviewed;
+    }
+
+    private int transitionReview(SettlementRecord record,boolean matched) {
+        String next=matched?SettlementRecord.DIVIDE_SUCCESS:"REVIEW";
+        if(next.equals(record.getDivideStatus())) return 0;
+        SettlementRecord patch=new SettlementRecord();patch.setDivideStatus(next);
+        // 保留原分账请求、商编、金额、明细及渠道流水。查询状态与本地领取状态 CAS，不能覆盖新业务变更。
+        return settlementRecordMapper.update(patch,new LambdaUpdateWrapper<SettlementRecord>()
+                .eq(SettlementRecord::getId,record.getId()).eq(SettlementRecord::getDivideStatus,record.getDivideStatus())
+                .eq(record.getDivideRequestId()!=null,SettlementRecord::getDivideRequestId,record.getDivideRequestId())
+                .isNull(record.getDivideRequestId()==null,SettlementRecord::getDivideRequestId));
+    }
+
+    private Long expectedReceiverAmount(List<SettlementRecord> batch, SettlementRecord record,boolean aggregate) {
+        if (!aggregate) return record.getDivideRequestedAmount();
+        long amount=0L;
+        for(SettlementRecord item:batch) {
+            if (!java.util.Objects.equals(record.getDivideReceiverNo(),item.getDivideReceiverNo())) continue;
+            if (item.getDivideRequestedAmount()==null || !java.util.Objects.equals(record.getDivideMerchantNo(),item.getDivideMerchantNo())) return null;
+            amount=Math.addExact(amount,item.getDivideRequestedAmount());
+        }
+        return amount;
+    }
+
+    private record ReceiverAmount(String receiver,long amount) { }
+
+    private List<ReceiverAmount> expectedReceivers(List<SettlementRecord> batch,boolean aggregate,String merchant) {
+        List<ReceiverAmount> expected=new ArrayList<>();
+        Map<String,Long> totals=new LinkedHashMap<>();
+        for(SettlementRecord record:batch) {
+            if (!merchant.equals(record.getDivideMerchantNo()) || record.getDivideReceiverNo()==null || record.getDivideReceiverNo().isBlank()
+                    || record.getDivideRequestedAmount()==null || record.getDivideRequestedAmount()<=0L) return List.of();
+            if (aggregate) totals.merge(record.getDivideReceiverNo(),record.getDivideRequestedAmount(),Math::addExact);
+            else expected.add(new ReceiverAmount(record.getDivideReceiverNo(),record.getDivideRequestedAmount()));
+        }
+        if (aggregate) totals.forEach((receiver,amount)->expected.add(new ReceiverAmount(receiver,amount)));
+        return expected;
+    }
+
+    /** 按完整原请求比对明细多重集合及第三方唯一流水，不能只匹配其中一条就释放资金。 */
+    private boolean completeBatchProof(Map<String,Object> result,List<ReceiverAmount> expected,String status) {
+        if (expected.isEmpty() || !List.of("SUCCESS","FAIL").contains(status)
+                || !(result.get("details") instanceof List<?> details) || details.size()!=expected.size()) return false;
+        Map<ReceiverAmount,Integer> remaining=new HashMap<>();
+        for(ReceiverAmount e:expected) remaining.merge(e,1,Integer::sum);
+        Set<String> uniqueDetails=new HashSet<>();
+        for(Object value:details) {
+            if (!(value instanceof Map<?,?> detail) || !status.equals(detail.get("status")) || !(detail.get("ledgerNo") instanceof String receiver)) return false;
+            Long amount;
+            try { amount=new java.math.BigDecimal(detail.get("amount").toString()).movePointRight(2).longValueExact(); }
+            catch (RuntimeException e) { return false; }
+            ReceiverAmount item=new ReceiverAmount(receiver,amount);
+            Integer count=remaining.get(item);
+            if (count==null || count<=0) return false;
+            remaining.put(item,count-1);
+            if ("SUCCESS".equals(status) && (!(detail.get("divideDetailNo") instanceof String no) || no.isBlank() || !uniqueDetails.add(no))) return false;
+        }
+        return remaining.values().stream().allMatch(n->n==0);
+    }
+
+    private boolean matchedFailure(Map<String,Object> result,String receiver,Long amount) {
+        if (amount==null || !(result.get("details") instanceof List<?> details)) return false;
+        int matched=0;
+        for(Object raw:details) {
+            if (!(raw instanceof Map<?,?> detail) || !receiver.equals(detail.get("ledgerNo"))) continue;
+            try {
+                if (detail.get("amount")==null || new java.math.BigDecimal(detail.get("amount").toString()).movePointRight(2).longValueExact()!=amount) continue;
+            } catch (ArithmeticException | NumberFormatException ex) { continue; }
+            if (!"FAIL".equals(detail.get("status"))) return false;
+            matched++;
+        }
+        return matched==1;
+    }
+
+    private String matchedDetail(Map<String,Object> result, String receiverNo, long amount) {
+        if (!(result.get("details") instanceof List<?> details)) return null;
+        String matched = null;
+        for (Object raw : details) {
+            if (!(raw instanceof Map<?,?> detail) || !receiverNo.equals(detail.get("ledgerNo"))) continue;
+            if (!"SUCCESS".equals(detail.get("status")) || detail.get("amount") == null) continue;
+            try {
+                if (new java.math.BigDecimal(detail.get("amount").toString()).movePointRight(2).longValueExact() != amount) continue;
+            } catch (ArithmeticException | NumberFormatException ex) { continue; }
+            if (matched != null || !(detail.get("divideDetailNo") instanceof String no) || no.isBlank()) return null;
+            matched = no;
+        }
+        return matched;
+    }
+
+    private boolean confirmDivide(SettlementRecord record,String requestId,long amount,String detailNo,Map<String,Object> result) {
+        SettlementRecord patch = new SettlementRecord();
+        patch.setDivideStatus(SettlementRecord.DIVIDE_SUCCESS);
+        patch.setDividedAmount(amount);
+        patch.setDivideTime(LocalDateTime.now());
+        patch.setYeepayDivideDetailNo(detailNo);
+        if (result.get("uniqueDivideNo") instanceof String uniqueNo && !uniqueNo.isBlank()) patch.setUniqueDivideNo(uniqueNo);
+        return settlementRecordMapper.update(patch, new LambdaUpdateWrapper<SettlementRecord>()
+                .eq(SettlementRecord::getId,record.getId()).eq(SettlementRecord::getDivideStatus,SettlementRecord.DIVIDE_PROCESSING)
+                .eq(SettlementRecord::getDivideRequestId,requestId)) == 1;
     }
 
     /** 只有「未分过且不在售后期冻结中」的记录可以发起分账。 */
@@ -659,8 +905,7 @@ public class OrderDivideService {
         SettlementRecord patch = new SettlementRecord();
         patch.setId(record.getId());
         patch.setDivideStatus(SettlementRecord.DIVIDE_PENDING_CLEARING);
-        settlementRecordMapper.updateById(patch);
-        record.setDivideStatus(SettlementRecord.DIVIDE_PENDING_CLEARING);
+        if (transitionUnsent(record, patch)) record.setDivideStatus(SettlementRecord.DIVIDE_PENDING_CLEARING);
     }
 
     private void markPendingOnboard(SettlementRecord record) {
@@ -670,7 +915,7 @@ public class OrderDivideService {
         SettlementRecord patch = new SettlementRecord();
         patch.setId(record.getId());
         patch.setDivideStatus(SettlementRecord.DIVIDE_PENDING_ONBOARD);
-        settlementRecordMapper.updateById(patch);
+        if (transitionUnsent(record, patch)) record.setDivideStatus(SettlementRecord.DIVIDE_PENDING_ONBOARD);
     }
 
     /**
@@ -688,7 +933,20 @@ public class OrderDivideService {
         patch.setId(record.getId());
         patch.setDivideStatus(SettlementRecord.DIVIDE_HOLD);
         patch.setDivideHoldUntil(holdUntil);
-        settlementRecordMapper.updateById(patch);
+        if (transitionUnsent(record, patch)) {
+            record.setDivideStatus(SettlementRecord.DIVIDE_HOLD);
+            record.setDivideHoldUntil(holdUntil);
+        }
+    }
+
+    private boolean transitionUnsent(SettlementRecord record, SettlementRecord patch) {
+        if (!isDivisible(record) || !isSettled(record)) return false;
+        LambdaUpdateWrapper<SettlementRecord> condition = new LambdaUpdateWrapper<SettlementRecord>()
+                .eq(SettlementRecord::getId, record.getId())
+                .eq(SettlementRecord::getStatus, record.getStatus());
+        if (record.getDivideStatus() == null) condition.isNull(SettlementRecord::getDivideStatus);
+        else condition.eq(SettlementRecord::getDivideStatus, record.getDivideStatus());
+        return settlementRecordMapper.update(patch, condition) == 1;
     }
 
     /** 该记录是否仍处于售后期冻结中。 */
@@ -700,75 +958,13 @@ public class OrderDivideService {
                 && record.getDivideHoldUntil().isAfter(LocalDateTime.now());
     }
 
-    /**
-     * 从分账响应里提取「ledgerNo → divideDetailNo」映射。
-     *
-     * <p>这是退款归集的技术前提：易宝归集要求传明细级单号，
-     * 只存批次级 {@code uniqueDivideNo} 无法定位到某个接收方。
-     *
-     * <p>响应缺失该字段时返回空 map，调用方会记 warn，
-     * 此时该笔订单的退款只能走「未分账」路径或人工处理。
-     */
-    @SuppressWarnings("unchecked")
-    private Map<String, String> parseDetailNos(Map<String, Object> result) {
-        Map<String, String> map = new HashMap<>();
-        if (result == null) {
-            return map;
-        }
-        Object raw = result.get("details");
-        if (!(raw instanceof List<?> list)) {
-            return map;
-        }
-        for (Object item : list) {
-            if (!(item instanceof Map<?, ?> detail)) {
-                continue;
-            }
-            Object ledgerNo = detail.get("ledgerNo");
-            Object detailNo = detail.get("divideDetailNo");
-            if (ledgerNo != null && detailNo != null) {
-                String no = String.valueOf(detailNo);
-                if (!no.isBlank()) {
-                    map.put(String.valueOf(ledgerNo), no);
-                }
-            }
-        }
-        return map;
-    }
-
-    /**
-     * 回写分账明细单号。
-     *
-     * <p>没有这个号，该条结算记录在退款时无法参与归集
-     * （易宝会拒绝或只能从平台账户垫付）。
-     */
-    private void writeDivideDetailNo(SettlementRecord record, String detailNo) {
-        if (detailNo == null || detailNo.isBlank()) {
-            log.warn("分账响应未返回 divideDetailNo，该笔退款将无法归集 "
-                    + "recordId={} subjectId={}", record.getId(), record.getSubjectId());
-            return;
-        }
+    private void markDivideFailed(SettlementRecord record, String requestId) {
         SettlementRecord patch = new SettlementRecord();
-        patch.setId(record.getId());
-        patch.setYeepayDivideDetailNo(detailNo);
-        settlementRecordMapper.updateById(patch);
-        record.setYeepayDivideDetailNo(detailNo);
-    }
-
-    private void updateDivideStatus(SettlementRecord record, String status,
-                                    String requestId, long dividedAmount) {
-        SettlementRecord patch = new SettlementRecord();
-        patch.setId(record.getId());
-        patch.setDivideStatus(status);
-        patch.setDivideRequestId(requestId);
-        if (dividedAmount > 0L) {
-            patch.setDividedAmount(dividedAmount);
-            patch.setDivideTime(LocalDateTime.now());
-        }
-        settlementRecordMapper.updateById(patch);
-    }
-
-    private String item0MerchantNo(List<DivideItem> items) {
-        return items.get(0).merchantNo;
+        patch.setDivideStatus(SettlementRecord.DIVIDE_FAIL);
+        settlementRecordMapper.update(patch, new LambdaUpdateWrapper<SettlementRecord>()
+                .eq(SettlementRecord::getId, record.getId())
+                .eq(SettlementRecord::getDivideStatus, SettlementRecord.DIVIDE_PROCESSING)
+                .eq(SettlementRecord::getDivideRequestId, requestId));
     }
 
     /**
@@ -783,8 +979,7 @@ public class OrderDivideService {
      * {@code divide/apply} 里一起分走，<b>不必等所有经营者都入驻</b>。
      * 否则订单会长期卡在「部分分账」，平台自己的现金流被冻结。
      *
-     * <p>与 {@link #item0MerchantNo} 的区别：这里按每条记录自己的
-     * {@code subjectId} 查，避免多主体同订单时串号。
+     * <p>按每条记录自己的 {@code subjectId} 查询，避免多主体同订单时串号。
      */
     private String receiverMerchantNo(SettlementRecord record) {
         if (record == null || record.getSubjectId() == null) {

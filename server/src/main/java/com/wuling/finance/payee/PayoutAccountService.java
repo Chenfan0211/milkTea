@@ -117,12 +117,14 @@ public class PayoutAccountService implements PayoutAccountPort {
             YeepaySettleCardPort.BindResult result = settleCardPort.bind(
                     merchantNo, input.getAccountType(), rawCardNo,
                     input.getBankCode(), input.getBranchCode());
-            if (result.accepted()) {
+            if (result!=null && result.accepted() && !result.unknown() && org.springframework.util.StringUtils.hasText(result.settleCardId())) {
                 account.setYeepaySettleCardId(result.settleCardId());
                 account.setVerifyStatus(PayoutAccount.VERIFY_PASS);
-            } else {
+            } else if (result!=null && !result.accepted() && !result.unknown()) {
                 account.setVerifyStatus(PayoutAccount.VERIFY_FAIL);
                 account.setVerifyMsg(result.failReason());
+            } else {
+                account.setVerifyMsg("结算卡绑定凭证未核实，等待核证");
             }
             accountMapper.updateById(account);
         } catch (Exception e) {
@@ -141,7 +143,7 @@ public class PayoutAccountService implements PayoutAccountPort {
         if (target == null || !subjectId.equals(target.getSubjectId())) {
             throw new BusinessException(ResultCode.NOT_FOUND, "结算卡不存在");
         }
-        if (!PayoutAccount.VERIFY_PASS.equals(target.getVerifyStatus())) {
+        if (!"ACTIVE".equals(target.getStatus()) || !usable(target)) {
             throw new BusinessException(ResultCode.BAD_REQUEST, "该卡尚未通过校验，不能设为默认");
         }
         // 先清后设：分两步避免唯一索引冲突
@@ -180,6 +182,9 @@ public class PayoutAccountService implements PayoutAccountPort {
      * <p>提现申请时固化写入 {@code withdrawal.payee_snapshot}，
      * 之后经营者换卡不影响历史提现单的凭证。只含掩码，不含明文卡号。
      */
+    @org.springframework.beans.factory.annotation.Value("${app.pay.callback-secret:}")
+    private String payoutProofSecret;
+
     @Override
     public String snapshot(Long subjectId) {
         PayoutAccount account = defaultAccount(subjectId);
@@ -193,7 +198,9 @@ public class PayoutAccountService implements PayoutAccountPort {
         snapshot.put("bankName", account.getBankName());
         snapshot.put("accountType", account.getAccountType());
         snapshot.put("yeepaySettleCardId", account.getYeepaySettleCardId());
+        snapshot.put("yeepayMerchantNo", yeepayMerchantNo(subjectId));
         try {
+            snapshot.put("cardFingerprint", com.wuling.common.security.PayoutCardFingerprint.of(SensitiveCrypto.decrypt(account.getBankCardNoEnc()), payoutProofSecret));
             return objectMapper.writeValueAsString(snapshot);
         } catch (Exception e) {
             log.warn("收款账户快照序列化失败 subjectId={} err={}", subjectId, e.getMessage());
@@ -211,15 +218,21 @@ public class PayoutAccountService implements PayoutAccountPort {
                 .eq(PayoutAccount::getStatus, "ACTIVE")
                 .last("limit 1"));
         if (account != null) {
-            return account;
+            return usable(account)?account:null;
         }
         // 兜底：没有默认卡时取最新一张已校验的卡（避免运营忘了设默认导致提现不可用）
-        return accountMapper.selectOne(new LambdaQueryWrapper<PayoutAccount>()
+        PayoutAccount fallback=accountMapper.selectOne(new LambdaQueryWrapper<PayoutAccount>()
                 .eq(PayoutAccount::getSubjectId, subjectId)
                 .eq(PayoutAccount::getVerifyStatus, PayoutAccount.VERIFY_PASS)
                 .eq(PayoutAccount::getStatus, "ACTIVE")
                 .orderByDesc(PayoutAccount::getId)
                 .last("limit 1"));
+        return usable(fallback)?fallback:null;
+    }
+
+    private boolean usable(PayoutAccount account) {
+        return account!=null && PayoutAccount.VERIFY_PASS.equals(account.getVerifyStatus())
+                && org.springframework.util.StringUtils.hasText(account.getYeepaySettleCardId());
     }
 
     /**

@@ -130,7 +130,7 @@ test('商城保留每一分并固定显示两位小数，饮品金额规则保�
   assert.equal(api.fenToYuan(1290), 12.9);
 });
 
-test('购物车未勾选商品也按普通用户与团长身份展示对应价格', async () => {
+test('购物车未勾选商品对所有身份统一展示基础价格', async () => {
   api.validateMallSkus = async () => ({
     items: [
       { skuId: 101, productId: 11, valid: true, availableStock: 10, salePrice: 1000, distributionCommission: 100 }
@@ -139,7 +139,7 @@ test('购物车未勾选商品也按普通用户与团长身份展示对应价�
   api.fetchMyRoles = async () => ({ roles: [] });
   const ordinary = page('cart');
   await ordinary.refreshValidation([item({ selected: false })]);
-  assert.equal(ordinary.data.items[0].unitPriceText, '¥11.00');
+  assert.equal(ordinary.data.items[0].unitPriceText, '¥10.00');
 
   api.fetchMyRoles = async () => ({ roles: [{ roleId: 'leader', status: 'active' }] });
   const leader = page('cart');

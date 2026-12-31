@@ -6,6 +6,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
+import org.springframework.beans.factory.annotation.Value;
 
 import java.util.List;
 import java.util.Map;
@@ -45,6 +46,9 @@ public class YeepayConfigReader {
     private final JdbcTemplate jdbcTemplate;
     private final ObjectMapper objectMapper;
 
+    @Value("${app.pay.wxpay.mch-id:${WXPAY_MCH_ID:}}")
+    private String environmentWxMerchantNo;
+
     /** 缓存值 + 缓存时间戳；用不可变快照避免读到半个对象。 */
     private final AtomicReference<Snapshot> cache = new AtomicReference<>();
 
@@ -62,6 +66,13 @@ public class YeepayConfigReader {
     public String platformMerchantNo() {
         Config cfg = load();
         return cfg == null ? null : blankToNull(cfg.platformMerchantNo);
+    }
+
+    /** 微信当前出资账户仅用于校验出款资格，不得改写历史凭证。 */
+    public String wxMerchantNo() {
+        Config cfg = load();
+        String configured = cfg == null ? null : blankToNull(cfg.wxMerchantNo);
+        return configured == null ? blankToNull(environmentWxMerchantNo) : configured;
     }
 
     /** 读取服务商主商编（易宝请求的 {@code parentMerchantNo}）。 */
@@ -113,6 +124,7 @@ public class YeepayConfigReader {
             cfg.appKey = text(node, "yeepayAppKey");
             cfg.merchantNo = text(node, "yeepayMerchantNo");
             cfg.platformMerchantNo = text(node, "yeepayPlatformMerchantNo");
+            cfg.wxMerchantNo = text(node, "wxMchId");
             return cfg;
         } catch (Exception e) {
             // 只记异常类型，不打印 pay_config 内容（含加密私钥）
@@ -135,6 +147,7 @@ public class YeepayConfigReader {
         String appKey;
         String merchantNo;
         String platformMerchantNo;
+        String wxMerchantNo;
     }
 
     private record Snapshot(Config config, long loadedAt) {

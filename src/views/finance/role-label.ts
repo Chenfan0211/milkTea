@@ -4,7 +4,8 @@ const roleLabels: Record<string, string> = {
   resource: '资源方',
   investor: '投资人',
   supplier: '供应商',
-  leader: '团长'
+  leader: '团长',
+  promoter: '个人推广收益'
 };
 
 export const financeRoleOptions = Object.entries(roleLabels).map(([value, label]) => ({ value, label }));

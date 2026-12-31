@@ -29,6 +29,8 @@ spring:
     password: ${RABBITMQ_PASSWORD:}
 
 app:
+  pay:
+    callback-secret: ${PAY_CALLBACK_SECRET:dev-only-pay-callback-secret-32bytes-min!}
   wx:
     subscribe:
       enabled: false

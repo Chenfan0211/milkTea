@@ -32,6 +32,7 @@ public interface YeepaySettleCardPort {
      * @param settleCardId 易宝结算卡 ID（成功后返回）
      * @param failReason   失败原因（易宝错误描述）
      */
-    record BindResult(boolean accepted, String settleCardId, String failReason) {
+    record BindResult(boolean accepted, String settleCardId, String failReason,boolean unknown) {
+        public BindResult(boolean accepted,String settleCardId,String failReason) { this(accepted,settleCardId,failReason,false); }
     }
 }

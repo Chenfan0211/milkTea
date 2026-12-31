@@ -23,12 +23,17 @@ public class WithdrawalController {
         this.auditLog = auditLog;
     }
 
+    @org.springframework.beans.factory.annotation.Autowired
+    private com.wuling.auth.service.AdminRbacGuard guard;
+
     /** 申请提现（申请人取自 JWT） */
     @PostMapping("/api/v1/app/withdrawals")
     public Result<Withdrawal> apply(@RequestParam Long subjectId,
                                     @RequestParam String roleType,
-                                    @RequestParam @Min(1) Long amount) {
-        return Result.ok(withdrawalService.apply(CurrentUser.require(), subjectId, roleType, amount));
+                                    @RequestParam @Min(1) Long amount,
+                                    @RequestParam(required=false) String fundChannel,
+                                    @RequestParam(required=false) String clientRequestId) {
+        return Result.ok(withdrawalService.apply(CurrentUser.require(), subjectId, roleType, amount, fundChannel, clientRequestId));
     }
 
     /**
@@ -40,8 +45,9 @@ public class WithdrawalController {
     @GetMapping("/api/v1/app/withdrawals")
     public Result<PageResult<Withdrawal>> myList(@RequestParam(defaultValue = "1") long current,
                                                  @RequestParam(defaultValue = "10") long size,
-                                                 @RequestParam(required = false) String status) {
-        return Result.ok(withdrawalService.pageByUser(CurrentUser.require(), current, size, status));
+                                                 @RequestParam(required = false) String status,
+                                                 @RequestParam(required = false) Long subjectId) {
+        return Result.ok(withdrawalService.pageByUser(CurrentUser.require(), current, size, status,subjectId));
     }
 
     /** 后台：提现列表 */
@@ -49,6 +55,7 @@ public class WithdrawalController {
     public Result<PageResult<Withdrawal>> adminList(@RequestParam(defaultValue = "1") long current,
                                                     @RequestParam(defaultValue = "10") long size,
                                                     @RequestParam(required = false) String status) {
+        guard.assertMenuAccess("finance_withdraw", "提现列表");
         return Result.ok(withdrawalService.page(current, size, status));
     }
 
@@ -57,6 +64,7 @@ public class WithdrawalController {
     public Result<Withdrawal> review(@PathVariable Long id,
                                      @RequestParam boolean approve,
                                      @RequestParam(required = false) String reason) {
+        guard.assertMenuAccess("finance_withdraw", "提现处理");
         Withdrawal before = withdrawalService.getById(id);
         Withdrawal after = withdrawalService.review(id, approve, reason);
         auditLog.recordChange("ADMIN", "WITHDRAW", approve ? "APPROVE" : "REJECT",
@@ -68,6 +76,7 @@ public class WithdrawalController {
     /** 后台：标记出款失败（自动解冻） */
     @PostMapping("/api/v1/admin/finance/withdrawals/{id}/fail")
     public Result<Withdrawal> fail(@PathVariable Long id, @RequestParam(required = false) String reason) {
+        guard.assertMenuAccess("finance_withdraw", "提现处理");
         Withdrawal before = withdrawalService.getById(id);
         Withdrawal after = withdrawalService.markFailed(id, reason);
         auditLog.recordChange("ADMIN", "WITHDRAW", "MARK_FAILED", after.getWithdrawNo(),
@@ -94,12 +103,26 @@ public class WithdrawalController {
     public Result<Withdrawal> adminApply(@RequestParam Long userId,
                                          @RequestParam Long subjectId,
                                          @RequestParam String roleType,
-                                         @RequestParam @Min(1) Long amount) {
-        Withdrawal created = withdrawalService.apply(userId, subjectId, roleType, amount);
+                                         @RequestParam @Min(1) Long amount,
+                                         @RequestParam(required=false) String fundChannel,
+                                         @RequestParam(required=false) String clientRequestId) {
+        guard.assertMenuAccess("finance_withdraw", "代发起提现");
+        Withdrawal created = withdrawalService.apply(userId, subjectId, roleType, amount, fundChannel, clientRequestId);
         auditLog.recordChange("ADMIN", "WITHDRAW", "ADMIN_APPLY",
                 created.getWithdrawNo(), null, created.getStatus(),
                 com.wuling.security.AdminUser.getUsername() == null ? "后台代发起提现" : "后台代发起提现：" + com.wuling.security.AdminUser.getUsername(), null);
         return Result.ok(created);
+    }
+
+    @GetMapping("/api/v1/app/withdrawals/balance")
+    public Result<java.util.List<WithdrawalService.ChannelBalance>> balances(@RequestParam Long subjectId, @RequestParam String roleType) {
+        return Result.ok(withdrawalService.channelBalances(CurrentUser.require(), subjectId, roleType));
+    }
+
+    @GetMapping("/api/v1/admin/finance/withdrawals/balance")
+    public Result<java.util.List<WithdrawalService.ChannelBalance>> adminBalances(@RequestParam Long userId, @RequestParam Long subjectId, @RequestParam String roleType) {
+        guard.assertMenuAccess("finance_withdraw", "代提现余额");
+        return Result.ok(withdrawalService.channelBalances(userId, subjectId, roleType));
     }
 
     /** 提现审核规则，兼容旧客户端的 instantLimit 字段恒为 0。 */

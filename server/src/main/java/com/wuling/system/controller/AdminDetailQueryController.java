@@ -3,6 +3,8 @@ package com.wuling.system.controller;
 import com.wuling.common.api.Result;
 import com.wuling.common.api.ResultCode;
 import com.wuling.common.exception.BusinessException;
+import com.wuling.finance.service.StoredValueSettlementFundingService;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.web.bind.annotation.*;
 
@@ -29,6 +31,10 @@ public class AdminDetailQueryController {
     private static final DateTimeFormatter FMT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
 
     private final JdbcTemplate jdbcTemplate;
+    private StoredValueSettlementFundingService storedValueFunding;
+
+    @Autowired
+    void setStoredValueFunding(StoredValueSettlementFundingService funding) { this.storedValueFunding = funding; }
 
     public AdminDetailQueryController(JdbcTemplate jdbcTemplate) {
         this.jdbcTemplate = jdbcTemplate;
@@ -87,12 +93,31 @@ public class AdminDetailQueryController {
         out.put("channelAmount", r.get("channel_amount"));
         out.put("investorAmount", r.get("investor_amount"));
         out.put("supplierAmount", r.get("supplier_amount"));
+        out.put("fundingPaidAmount",r.get("funding_paid_amount"));
         out.put("leaderAmount", r.get("leader_amount") == null ? 0L : r.get("leader_amount"));
+        if (r.get("promotion_rule_version") != null) {
+            out.put("promotionOwnerUserId",r.get("promotion_owner_user_id"));
+            out.put("promotionOwnerSubjectId",r.get("promotion_owner_subject_id"));
+            out.put("promotionRuleVersion",r.get("promotion_rule_version"));
+            out.put("promotionFirstOrder",r.get("promotion_first_order"));
+            out.put("promotionCommission",r.get("promotion_commission"));
+            out.put("promotionRegionReward",r.get("promotion_region_reward"));
+            out.put("promotionPaidAmount",r.get("promotion_paid_amount"));
+            var totals=jdbcTemplate.queryForMap("select coalesce(sum(commission_refund),0) commission,coalesce(sum(region_refund),0) region from promotion_refund_posting where order_id=?",r.get("order_id"));
+            long commissionRefund=((Number)totals.get("commission")).longValue(),regionRefund=((Number)totals.get("region")).longValue();
+            out.put("refundPromotionCommission",commissionRefund);out.put("refundPromotionRegionReward",regionRefund);
+            out.put("netPromotionCommission",((Number)r.get("promotion_commission")).longValue()-commissionRefund);
+            out.put("netPromotionRegionReward",((Number)r.get("promotion_region_reward")).longValue()-regionRefund);
+        }
         out.put("platformCommission", r.get("platform_commission"));
         out.put("platformBonus", r.get("platform_bonus"));
         out.put("totalCheck", r.get("total_check"));
         out.put("status", r.get("status"));
         out.put("createTime", toTimeText(r.get("create_time")));
+        if (storedValueFunding != null && r.get("order_id") instanceof Number orderId) {
+            var funding = storedValueFunding.auditOrder(orderId.longValue());
+            if (!funding.isEmpty()) out.put("storedValueFunding", funding);
+        }
         return Result.ok(out);
     }
 

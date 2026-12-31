@@ -51,6 +51,12 @@ public class WxRefundNotifyController {
     private final WxPayNotifyService notifyService;
     private final RefundService refundService;
     private final GiftCardRefundService giftCardRefundService;
+    private com.wuling.trade.pay.promotion.PromotionPaymentService promotionPayments;
+
+    @org.springframework.beans.factory.annotation.Autowired
+    void setPromotionPayments(com.wuling.trade.pay.promotion.PromotionPaymentService service) {
+        this.promotionPayments = service;
+    }
     private final ObjectMapper objectMapper = new ObjectMapper();
 
     public WxRefundNotifyController(WxPayNotifyService notifyService,
@@ -97,8 +103,15 @@ public class WxRefundNotifyController {
             }
 
             boolean success = "SUCCESS".equals(refundStatus);
-            // CLOSED / ABNORMAL 均为失败；PROCESSING 理论上已被上面过滤
-            if (refundNo.startsWith("GR")) {
+            // ABNORMAL 可在微信商户平台后续处理，保留原退款单待查，不生成失败重试的新号。
+            if(!success && !"CLOSED".equals(refundStatus))return success();
+            if (com.wuling.trade.pay.promotion.PromotionPaymentService.isRefund(refundNo)) {
+                JsonNode amount = node.path("amount");
+                promotionPayments.refundResultVerified(orderNo,refundNo,
+                        amount.path("refund").isIntegralNumber()?amount.path("refund").longValue():null,
+                        amount.path("total").isIntegralNumber()?amount.path("total").longValue():null,
+                        "WXPAY",text(node,"mchid"),success);
+            } else if (refundNo.startsWith("GR")) {
                 giftCardRefundService.onRefundResult(
                         orderNo,
                         refundNo,
@@ -106,8 +119,7 @@ public class WxRefundNotifyController {
                         success ? text(node, "refund_id") : null,
                         success ? null : "微信退款状态：" + refundStatus);
             } else {
-                refundService.onRefundResult(refundNo, success,
-                        success ? null : "微信退款状态：" + refundStatus);
+                refundService.reconcileRefundNotification(orderNo,refundNo,"WXPAY");
             }
             return success();
         } catch (Exception e) {

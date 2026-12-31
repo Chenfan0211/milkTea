@@ -7,6 +7,8 @@ import com.wuling.common.exception.BusinessException;
 import com.wuling.common.mq.MqConstants;
 import com.wuling.common.mq.event.OrderPaidEvent;
 import com.wuling.common.mq.event.OrderVerifiedEvent;
+import com.wuling.common.mq.event.MallPromotionSnapshot;
+import com.wuling.common.mq.event.MallPromotionMath;
 import com.wuling.common.mq.event.SubscribeMessageEvent;
 import com.wuling.common.outbox.OutboxService;
 import com.wuling.trade.dto.CreateMallOrderRequest;
@@ -54,6 +56,10 @@ public class MallOrderService {
     private final MallOrderLookupService lookupService;
     private final OutboxService outboxService;
     private final OrderService orderService;
+    private com.wuling.trade.mapper.MallAfterSaleMapper promotionAfterSales;
+
+    @org.springframework.beans.factory.annotation.Autowired
+    void setPromotionAfterSales(com.wuling.trade.mapper.MallAfterSaleMapper mapper) { promotionAfterSales=mapper; }
 
     public MallOrderService(OrderMapper orderMapper, OrderItemMapper orderItemMapper,
                             OrderShippingMapper shippingMapper, MallCatalogPort catalogPort,
@@ -79,7 +85,10 @@ public class MallOrderService {
      */
     public MallCheckoutQuoteDTO quote(Long userId, MallCheckoutQuoteRequest request) {
         Map<Long, Integer> quantities = mergeQuoteItems(request.getItems());
-        MallLeaderPort.LeaderInfo leaderInfo = leaderPort.resolve(userId);
+        MallPromotionSnapshot promotion = leaderPort.resolvePromotion(userId);
+        int discountBps = promotion != null && userId != null && value(orderMapper.readPromotionFirstOrder(userId)) > 0
+                ? promotion.buyerDiscountBps() : 10000;
+        MallLeaderPort.LeaderInfo leaderInfo = promotion == null ? leaderPort.resolve(userId) : MallLeaderPort.LeaderInfo.none();
         boolean leaderBuyer = leaderInfo.leader();
         List<MallCatalogPort.SkuView> skus = catalogPort.findSkus(new ArrayList<>(quantities.keySet()));
         Map<Long, MallCatalogPort.SkuView> skuMap = skus.stream()
@@ -118,8 +127,18 @@ public class MallOrderService {
                 line.setValid(false);
                 line.setReason("可用库存不足");
             } else {
-                long unitPrice = leaderBuyer ? sku.salePrice() : sku.salePrice() + sku.distributionCommission();
-                long lineCommission = leaderBuyer ? 0L : sku.distributionCommission();
+                long unitPrice = promotion == null
+                        ? (leaderBuyer ? sku.salePrice() : sku.salePrice() + sku.distributionCommission())
+                        : MallPromotionMath.discountedPrice(sku.salePrice(), discountBps);
+                long lineCommission = promotion != null || leaderBuyer ? 0L : sku.distributionCommission();
+                if (promotion != null && !MallPromotionMath.coversMinimum(unitPrice, sku.costPrice(), promotion.platformMinBps())) {
+                    line.setValid(false);
+                    line.setReason("商品当前价格不足以覆盖供货成本和平台保底");
+                    orderError = line.getReason();
+                    orderable = false;
+                    lines.add(line);
+                    continue;
+                }
                 line.setUnitPrice(unitPrice);
                 line.setDistributionCommission(lineCommission);
                 line.setLineAmount(unitPrice * quantity);
@@ -168,11 +187,15 @@ public class MallOrderService {
 
         // 团长定价：团长身份的用户按 SKU 售价结算（不加分销佣金，也不给上级团长分佣）；
         // 非团长按「售价 + 分销佣金」结算，佣金在订单完成后归其归属团长（无归属并入平台）。
-        MallLeaderPort.LeaderInfo leaderInfo = leaderPort.resolve(userId);
+        MallPromotionSnapshot promotion = leaderPort.resolvePromotion(userId);
+        int discountBps = promotion != null && value(orderMapper.readPromotionFirstOrder(userId)) > 0
+                ? promotion.buyerDiscountBps() : 10000;
+        MallLeaderPort.LeaderInfo leaderInfo = promotion == null ? leaderPort.resolve(userId) : MallLeaderPort.LeaderInfo.none();
         boolean leaderBuyer = leaderInfo.leader();
         Long leaderSubjectId = leaderInfo.leaderSubjectId();
         Long leaderUserId = leaderInfo.leaderUserId();
         long total = 0L;
+        long baseTotal = 0L;
         for (Long skuId : quantities.keySet().stream().sorted().toList()) {
             MallCatalogPort.SkuView sku = skuMap.get(skuId);
             int quantity = quantities.get(skuId);
@@ -192,19 +215,25 @@ public class MallOrderService {
             item.setSpecSnapshot(toSpecJson(sku.specValue()));
             item.setImage(sku.image());
             // 团长：unitPrice = 售价；非团长：unitPrice = 售价 + 分销佣金（分/件）
-            long unitPrice = leaderBuyer ? sku.salePrice() : sku.salePrice() + sku.distributionCommission();
+            long unitPrice = promotion == null
+                    ? (leaderBuyer ? sku.salePrice() : sku.salePrice() + sku.distributionCommission())
+                    : MallPromotionMath.discountedPrice(sku.salePrice(), discountBps);
+            if (promotion != null && !MallPromotionMath.coversMinimum(unitPrice, sku.costPrice(), promotion.platformMinBps())) {
+                throw new BusinessException(ResultCode.BAD_REQUEST, "商品当前价格不足以覆盖供货成本和平台保底：" + sku.name());
+            }
             item.setUnitPrice(unitPrice);
             item.setOriginalPrice(sku.originalPrice());
             item.setCostPrice(sku.costPrice());
-            item.setPlatformCommission(sku.platformCommission());
+            item.setPlatformCommission(promotion == null ? sku.platformCommission() : 0L);
             // 团长买家实付不含佣金：佣金快照置 0，分账不得切出不存在的金额（守恒）
-            item.setDistributionCommission(leaderBuyer ? 0L : sku.distributionCommission());
+            item.setDistributionCommission(promotion != null || leaderBuyer ? 0L : sku.distributionCommission());
             item.setSupplierSubjectId(sku.supplierSubjectId());
             item.setQuantity(quantity);
             item.setSubTotal(sku.salePrice() * quantity);
             item.setSubTotal(unitPrice * quantity);
             items.add(item);
             total += item.getSubTotal();
+            baseTotal += promotion == null ? item.getSubTotal() : sku.salePrice() * quantity;
         }
 
         Order order = new Order();
@@ -219,14 +248,25 @@ public class MallOrderService {
         order.setLeaderSubjectId(leaderSubjectId);
         order.setLeaderUserId(leaderUserId);
         order.setLeaderAttributionType(leaderBuyer ? "SELF" : leaderSubjectId != null ? "OTHER" : "PLATFORM");
+        if (promotion != null) {
+            order.setPromotionOwnerUserId(promotion.ownerUserId());
+            order.setPromotionOwnerSubjectId(promotion.ownerSubjectId());
+            order.setPromotionRuleVersion(promotion.ruleVersion());
+            try {
+                order.setPromotionSnapshot(JSON.writeValueAsString(promotion));
+            } catch (Exception e) {
+                throw new IllegalStateException("商城归属快照保存失败", e);
+            }
+            order.setLeaderAttributionType(null);
+        }
         order.setMealType("MALL");
         order.setStatus(OrderService.STATUS_CREATED);
         order.setPayStatus("UNPAID");
         order.setPayChannel(normalizePayChannel(request.getPayChannel()));
         order.setTotalAmount(total);
         // 商城不参与任何优惠抵扣；SKU 划线价只用于展示，不记入订单优惠金额。
-        order.setOriginalAmount(total);
-        order.setDiscountAmount(0L);
+        order.setOriginalAmount(baseTotal);
+        order.setDiscountAmount(baseTotal - total);
         order.setPaidAmount(total);
         order.setCreateTime(LocalDateTime.now());
         order.setCouponDiscount(0L);
@@ -265,7 +305,7 @@ public class MallOrderService {
         return orderService.toDTO(order, items);
     }
 
-    @Transactional(rollbackFor = Exception.class)
+    @Transactional(rollbackFor = Exception.class,isolation=org.springframework.transaction.annotation.Isolation.READ_COMMITTED)
     public OrderDTO confirmReceipt(Long userId, String orderNo) {
         Order order = lockMallOrder(orderNo);
         if (!order.getUserId().equals(userId)) {
@@ -275,7 +315,7 @@ public class MallOrderService {
         return orderService.toDTO(order, loadItems(order.getId()));
     }
 
-    @Transactional(rollbackFor = Exception.class)
+    @Transactional(rollbackFor = Exception.class,isolation=org.springframework.transaction.annotation.Isolation.READ_COMMITTED)
     public void completeBySystem(String orderNo) {
         Order order = lockMallOrder(orderNo);
         complete(order);
@@ -322,7 +362,62 @@ public class MallOrderService {
             throw new BusinessException(ResultCode.BAD_REQUEST, "仅待收货订单可确认收货");
         }
         List<OrderItem> items = loadItems(order.getId());
-        orderService.markMallCompleted(order, LocalDateTime.now());
+        LocalDateTime completed = LocalDateTime.now(java.time.ZoneId.of("Asia/Shanghai"));
+        MallPromotionSnapshot promotion = readPromotion(order);
+        if ("PENDING".equalsIgnoreCase(order.getRefundStatus())) {
+            throw new BusinessException(ResultCode.BAD_REQUEST,"订单退款处理中，请退款完成后再确认收货");
+        }
+        long settlementPaid = value(order.getPaidAmount());
+        long refundCutoff = 0L;
+        long priorRefund=value(orderMapper.successfulRefundTotal(order.getId()));
+        if (priorRefund<0 || priorRefund>settlementPaid) throw new IllegalStateException("收货前累计退款金额不合法");
+        if (priorRefund>0 || promotion!=null && promotionAfterSales!=null) {
+            if (promotionAfterSales==null) throw new IllegalStateException("原收货退款明细不可核对");
+            ArrayList<OrderItem> remaining = new ArrayList<>();
+            for (OrderItem item : items) {
+                int remainingQuantity = quantity(item) - promotionAfterSales.selectSuccessRefundedQuantity(order.getId(),item.getId());
+                if (remainingQuantity < 0) throw new IllegalStateException("有效收货数量非法");
+                if (remainingQuantity > 0) {
+                    item.setQuantity(remainingQuantity);
+                    item.setSubTotal(value(item.getUnitPrice()) * remainingQuantity);
+                    remaining.add(item);
+                }
+            }
+            items = remaining;
+            settlementPaid -= priorRefund;
+            refundCutoff = value(orderMapper.latestSuccessfulRefundId(order.getId()));
+            if (settlementPaid != items.stream().mapToLong(item -> value(item.getSubTotal())).sum()) {
+                throw new IllegalStateException("有效收货实付与商品明细不一致");
+            }
+        }
+        orderMapper.captureSettlementIncludedRefunds(order.getId());
+        order.setFundingSettlementPaid(settlementPaid);
+        order.setFundingSettlementRefundMaxId(refundCutoff);
+        boolean firstOrder = false;
+        if (settlementPaid > 0L) {
+            orderMapper.claimPromotionFirstOrder(order.getUserId(), order.getId());
+            firstOrder = Objects.equals(orderMapper.findPromotionFirstOrder(order.getUserId()), order.getId());
+        }
+        if (promotion != null) {
+            long cost = items.stream().mapToLong(item -> value(item.getCostPrice()) * quantity(item)).sum();
+            MallPromotionMath.Allocation allocation = MallPromotionMath.allocate(settlementPaid, cost, promotion, firstOrder);
+            Order patch = new Order();
+            patch.setId(order.getId());
+            patch.setPromotionFirstOrder(firstOrder);
+            patch.setPromotionCommission(allocation.commission());
+            patch.setPromotionRegionReward(allocation.region());
+            patch.setPromotionSettlementPaid(settlementPaid);
+            patch.setPromotionSettlementCost(cost);
+            patch.setPromotionSettlementRefundMaxId(refundCutoff);
+            orderMapper.updateById(patch);
+            order.setPromotionFirstOrder(firstOrder);
+            order.setPromotionCommission(allocation.commission());
+            order.setPromotionRegionReward(allocation.region());
+            order.setPromotionSettlementPaid(settlementPaid);
+            order.setPromotionSettlementCost(cost);
+            order.setPromotionSettlementRefundMaxId(refundCutoff);
+        }
+        orderService.markMallCompleted(order, completed);
 
         int itemCount = items.stream().mapToInt(item -> item.getQuantity() == null ? 1 : item.getQuantity()).sum();
         long platformCommission = items.stream()
@@ -334,13 +429,18 @@ public class MallOrderService {
         OrderVerifiedEvent settlement = new OrderVerifiedEvent();
         settlement.setOrderId(order.getId());
         settlement.setOrderNo(order.getOrderNo());
-        settlement.setPaidAmount(order.getPaidAmount());
+        settlement.setPaidAmount(settlementPaid);
         settlement.setItemCount(itemCount);
         settlement.setStoreSubjectId(order.getStoreSubjectId());
         settlement.setChannelSubjectId(order.getChannelSubjectId());
         settlement.setSplitRuleId(order.getSplitRuleId());
         settlement.setMallOrder(true);
         settlement.setLeaderSubjectId(order.getLeaderSubjectId());
+        settlement.setPromotionSnapshot(promotion);
+        if (promotion != null) {
+            settlement.setPromotionFirstOrder(firstOrder);
+            settlement.setPromotionCompletedDate(completed.toLocalDate().toString());
+        }
         settlement.setSplitRuleSnapshot(null);
         settlement.setPlatformCommission(platformCommission);
         settlement.setLines(lines);
@@ -356,6 +456,15 @@ public class MallOrderService {
         accrual.setStoreSubjectId(order.getStoreSubjectId());
         outboxService.enqueue("MALL_ORDER", order.getOrderNo(), "MALL_ORDER_COMPLETED_ACCRUAL",
                 MqConstants.PAYMENT_SUCCESS_ROUTING_KEY, order.getOrderNo(), accrual);
+    }
+
+    private MallPromotionSnapshot readPromotion(Order order) {
+        if (order.getPromotionSnapshot() == null) return null;
+        try {
+            return JSON.readValue(order.getPromotionSnapshot(), MallPromotionSnapshot.class);
+        } catch (Exception e) {
+            throw new IllegalStateException("商城归属快照无效 orderNo=" + order.getOrderNo(), e);
+        }
     }
 
     private void enqueueShippedMessage(Order order, OrderShipping shipping, List<OrderItem> items) {

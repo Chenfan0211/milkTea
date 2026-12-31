@@ -19,6 +19,16 @@ public class RemoteMallRuleAdapter implements MallRulePort {
     @SuppressWarnings("unchecked")
     public SplitRuleSnapshot snapshot(Long ruleId) {
         String path = ruleId == null ? "/internal/split-rule/current" : "/internal/split-rule/" + ruleId;
+        return read(path);
+    }
+
+    @Override
+    public SplitRuleSnapshot snapshotForProduct(Long productId) {
+        return read("/internal/split-rule/product/"+productId);
+    }
+
+    @SuppressWarnings("unchecked")
+    private SplitRuleSnapshot read(String path) {
         Map<String, Object> body = serverRestClient.get().uri(path).retrieve().body(Map.class);
         if (body == null || body.get("ruleId") == null) return null;
         return new SplitRuleSnapshot(asLong(body.get("ruleId")), asInt(body.get("storeRatio")),

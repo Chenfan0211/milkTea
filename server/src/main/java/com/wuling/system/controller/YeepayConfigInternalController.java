@@ -2,14 +2,19 @@ package com.wuling.system.controller;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.wuling.common.security.InternalFundsSigner;
 import com.wuling.common.security.SensitiveCrypto;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.server.ResponseStatusException;
 
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -35,13 +40,17 @@ import java.util.Map;
 public class YeepayConfigInternalController {
 
     private static final Logger log = LoggerFactory.getLogger(YeepayConfigInternalController.class);
+    private static final String CONFIG_PATH = "/internal/platform/yeepay-config";
 
     private final JdbcTemplate jdbcTemplate;
     private final ObjectMapper objectMapper;
+    private final String callbackSecret;
 
-    public YeepayConfigInternalController(JdbcTemplate jdbcTemplate, ObjectMapper objectMapper) {
+    public YeepayConfigInternalController(JdbcTemplate jdbcTemplate, ObjectMapper objectMapper,
+                                         @Value("${app.pay.callback-secret:}") String callbackSecret) {
         this.jdbcTemplate = jdbcTemplate;
         this.objectMapper = objectMapper;
+        this.callbackSecret = callbackSecret;
     }
 
     /**
@@ -51,7 +60,17 @@ public class YeepayConfigInternalController {
      * @return { appKey, merchantNo, platformMerchantNo, privateKey, yopPublicKey, complete }
      */
     @GetMapping("/yeepay-config")
-    public Map<String, Object> yeepayConfig(@RequestParam(defaultValue = "1") long subjectId) {
+    public Map<String, Object> yeepayConfig(@RequestParam(defaultValue = "1") long subjectId,
+                                           @RequestHeader(value = InternalFundsSigner.TIMESTAMP_HEADER, required = false) String timestamp,
+                                           @RequestHeader(value = InternalFundsSigner.SIGNATURE_HEADER, required = false) String signature) {
+        if (subjectId != 1 || !InternalFundsSigner.verify(callbackSecret, CONFIG_PATH,
+                Map.of("subjectId", subjectId), timestamp, signature)) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "资金配置请求未通过认证");
+        }
+        return InternalFundsSigner.signedResponse(callbackSecret, CONFIG_PATH, signature, readConfiguration(subjectId));
+    }
+
+    private Map<String, Object> readConfiguration(long subjectId) {
         List<Map<String, Object>> rows = jdbcTemplate.queryForList(
                 "select pay_config from platform_profile where subject_id = ? and deleted = 0",
                 subjectId);
@@ -69,10 +88,10 @@ public class YeepayConfigInternalController {
             String encPrivateKey = text(node, "yeepayPrivateKey");
             String yopPublicKey = text(node, "yeepayYopPublicKey");
 
-            if (appKey == null || merchantNo == null || encPrivateKey == null) {
+            if (appKey == null || merchantNo == null || platformNo == null || encPrivateKey == null) {
                 log.warn("易宝配置不完整 subjectId={} appKey={} merchantNo={} 私钥={}",
                         subjectId, appKey != null, merchantNo != null, encPrivateKey != null);
-                return incomplete("易宝配置不完整（需要 appKey / merchantNo / privateKey）");
+                return incomplete("易宝配置不完整（需要 appKey / merchantNo / platformMerchantNo / privateKey）");
             }
 
             String privateKey;
@@ -96,8 +115,8 @@ public class YeepayConfigInternalController {
                     platformNo == null ? "未配置" : "已配置");
             return result;
         } catch (Exception e) {
-            log.error("解析易宝配置失败 subjectId={} err={}", subjectId, e.getMessage());
-            return incomplete("配置解析失败：" + e.getMessage());
+            log.error("解析易宝配置失败 subjectId={} err={}", subjectId, e.getClass().getSimpleName());
+            return incomplete("配置解析失败");
         }
     }
 
@@ -110,6 +129,6 @@ public class YeepayConfigInternalController {
 
     private String text(JsonNode node, String field) {
         JsonNode v = node.path(field);
-        return v.isMissingNode() || v.isNull() ? null : v.asText();
+        return v.isMissingNode() || v.isNull() || v.asText().isBlank() ? null : v.asText();
     }
 }

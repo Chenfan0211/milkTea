@@ -202,8 +202,7 @@ public class MallAfterSaleService {
         }
         Refund refund = refundService.refundAfterSale(order, afterSale, remark);
         LocalDateTime now = LocalDateTime.now();
-        // 储值余额支付会在 refundAfterSale 内同步推进到 SUCCESS/FAILED；
-        // 回查数据库失败时保留已推进的内存状态，不能把已成功的退款降级为 REFUNDING。
+        // 退款状态以原持久化单据为准；储值退款提交后由同一业务号幂等返还。
         Refund persistedRefund = refund == null || refund.getId() == null || refundMapper == null
                 ? null : refundMapper.selectById(refund.getId());
         Refund latestRefund = persistedRefund == null ? refund : persistedRefund;

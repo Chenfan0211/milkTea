@@ -70,6 +70,10 @@
       ]
     },
     {
+      "root": "packagePromotion",
+      "pages": ["pages/promotion/promotion"]
+    },
+    {
       "root": "packageHealth",
       "pages": ["pages/capture/capture", "pages/report/report", "pages/history/history"]
     },

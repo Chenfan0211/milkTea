@@ -3,9 +3,12 @@ package com.wuling.user.mapper;
 import com.baomidou.mybatisplus.core.mapper.BaseMapper;
 import com.wuling.user.entity.AppUser;
 import org.apache.ibatis.annotations.Param;
+import org.apache.ibatis.annotations.Select;
 import org.apache.ibatis.annotations.Update;
 
 public interface AppUserMapper extends BaseMapper<AppUser> {
+    @Select("select id from app_user where id=#{userId} and deleted=0 for update")
+    Long lockBalanceUser(@Param("userId")Long userId);
 
     /**
      * 原子增减时光币（防丢更新）。

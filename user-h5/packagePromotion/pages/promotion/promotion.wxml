@@ -1,0 +1,188 @@
+<view class="promotion-page">
+  <navigation-bar title="商城推广" back="{{true}}" background="#FFFFFF" color="#2F302D" />
+  <view wx:if="{{profile}}" class="promotion-tabs">
+    <view wx:for="{{tabs}}" wx:key="id" data-tab="{{item.id}}" class="promotion-tab {{tab === item.id ? 'is-active' : ''}}" bindtap="selectTab" aria-role="button" aria-label="{{item.label}}">{{item.label}}</view>
+  </view>
+  <scroll-view class="promotion-scroll" scroll-y show-scrollbar="{{false}}">
+    <view class="promotion-content">
+      <view wx:if="{{sectionError}}" class="promotion-card">
+        <text class="promotion-note">{{sectionError}}</text>
+        <view class="promotion-button promotion-button--secondary" bindtap="reloadSection" aria-role="button" aria-label="重新加载当前内容">重新加载</view>
+      </view>
+      <view wx:if="{{loading}}" class="promotion-state">推广资料加载中</view>
+      <view wx:elif="{{error}}" class="promotion-state">
+        <text>{{error}}</text>
+        <view class="promotion-button" bindtap="refresh" aria-role="button" aria-label="重新加载推广资料">重新加载</view>
+      </view>
+      <view wx:elif="{{!profile}}" class="promotion-state">
+        <empty-state icon="/assets/icons/lucide/users.svg" title="请先登录" description="登录后查看推广码、粉丝与个人收益" />
+        <view class="promotion-button" bindtap="login" aria-role="button" aria-label="登录">登录</view>
+      </view>
+      <block wx:elif="{{tab === 'profile'}}">
+        <view class="promotion-card promotion-identity">
+          <text class="promotion-label">当前推广等级</text>
+          <text class="promotion-amount">{{profile.levelName}}</text>
+          <view class="promotion-stat-row">
+            <view><text class="promotion-value">{{profile.fanCount}}</text><text class="promotion-label">直属粉丝</text></view>
+            <view><text class="promotion-value">{{profile.todayCount}}</text><text class="promotion-label">今日新增</text></view>
+          </view>
+        </view>
+        <view class="promotion-card" wx:if="{{profile.identities.length}}">
+          <text class="promotion-heading">有效推广身份</text>
+          <view class="promotion-identities"><text wx:for="{{profile.identities}}" wx:key="identity" class="promotion-tag">{{item.name}}</text></view>
+          <view class="promotion-stat-row">
+            <view><text class="promotion-value">{{profile.firstRateBpsText}}</text><text class="promotion-label">首单佣金</text></view>
+            <view><text class="promotion-value">{{profile.repeatRateBpsText}}</text><text class="promotion-label">复购佣金</text></view>
+            <view><text class="promotion-value">{{profile.dividendRateBpsText}}</text><text class="promotion-label">分红计提</text></view>
+          </view>
+          <text wx:if="{{profile.regionReward > 0}}" class="promotion-note">区域订单奖励 ¥{{profile.regionRewardText}}/单</text>
+          <text class="promotion-note">同类佣金按有效身份中的最高档位计算，实际结算受订单资金及退款规则约束。</text>
+        </view>
+        <view class="promotion-card promotion-qr">
+          <text class="promotion-heading">我的推广码</text>
+          <image wx:if="{{qr}}" class="promotion-code-image" src="{{qr}}" data-src="{{qr}}" mode="aspectFit" binderror="qrError" bindtap="previewQr" aria-role="button" aria-label="放大我的推广二维码" />
+          <view wx:elif="{{qrError}}" class="promotion-state">
+            <text>{{qrError}}</text>
+            <view class="promotion-button promotion-button--secondary" bindtap="loadQr" aria-role="button" aria-label="重新加载二维码">重新加载</view>
+          </view>
+          <text wx:else class="promotion-label">小程序码加载中</text>
+          <view wx:if="{{qr}}" class="promotion-qr-actions">
+            <view class="promotion-button promotion-button--secondary" bindtap="saveQr" aria-role="button" aria-label="保存推广码到相册">保存图片</view>
+            <view class="promotion-button" bindtap="shareQr" aria-role="button" aria-label="分享推广码给好友">分享好友</view>
+          </view>
+          <text class="promotion-value">{{profile.inviteCode}}</text>
+          <view class="promotion-button promotion-button--secondary" bindtap="copyCode" aria-role="button" aria-label="复制邀请码">复制邀请码</view>
+          <text class="promotion-note">好友扫描小程序码或填写邀请码完成直属归属绑定。可通过右上角菜单分享商城。</text>
+        </view>
+        <view class="promotion-card">
+          <text class="promotion-heading">我的邀请关系</text>
+          <text wx:if="{{profile.parentUserId}}" class="promotion-note">已绑定邀请人，归属长期有效。</text>
+          <block wx:else>
+            <text class="promotion-note">首次有效绑定后不可自行更改。</text>
+            <input class="promotion-input" value="{{inviteInput}}" placeholder="请输入邀请码" bindinput="handleInviteInput" aria-label="邀请码" />
+            <view class="promotion-button" bindtap="submitBind" aria-role="button" aria-label="确认绑定邀请人">确认绑定</view>
+          </block>
+        </view>
+      </block>
+      <block wx:elif="{{tab === 'fans'}}">
+        <view class="promotion-card promotion-stat-row">
+          <view><text class="promotion-value">{{profile.fanCount}}</text><text class="promotion-label">直属粉丝</text></view>
+          <view><text class="promotion-value">{{profile.todayCount}}</text><text class="promotion-label">今日新增</text></view>
+        </view>
+        <view wx:for="{{fans}}" wx:key="fanUserId" class="promotion-card promotion-list-row">
+          <image class="promotion-avatar" src="{{item.avatar || '/assets/images/3x/profile-avatar.jpg'}}" mode="aspectFill" />
+          <view class="promotion-list-main">
+            <text class="promotion-heading promotion-fan-name">{{item.nickName || '微信用户'}}</text>
+            <text class="promotion-label">绑定时间 {{item.bindTime}}</text>
+          </view>
+          <text class="promotion-tag">{{item.levelName}}</text>
+        </view>
+        <empty-state wx:if="{{!fans.length && !listLoading && !sectionError}}" icon="/assets/icons/lucide/users.svg" title="暂无直属粉丝" description="可分享推广码邀请好友" />
+        <view wx:if="{{fanMore}}" class="promotion-button promotion-button--secondary" bindtap="moreFans" aria-role="button" aria-label="加载更多粉丝">{{listLoading ? '加载中' : '加载更多'}}</view>
+      </block>
+      <block wx:elif="{{tab === 'tiers'}}">
+        <view class="promotion-card">
+          <text class="promotion-label">当前推广等级</text>
+          <text class="promotion-amount">{{profile.levelName}}</text>
+          <text class="promotion-note">推广等级独立于原会员等级，适用品类及价格权益以平台实际配置为准。</text>
+        </view>
+        <view wx:if="{{pendingOrder}}" class="promotion-card">
+          <text class="promotion-heading">您有待处理的开通订单</text>
+          <text class="promotion-note">{{pendingOrder.orderNo}}</text>
+          <view class="promotion-button" bindtap="continuePayment" aria-role="button" aria-label="处理待支付开通订单">{{paying ? '处理中' : '查询并继续支付'}}</view>
+          <view class="promotion-button promotion-button--secondary" bindtap="cancelPendingOrder" aria-role="button" aria-label="取消待支付开通订单">取消订单</view>
+        </view>
+        <view wx:for="{{tierList}}" wx:key="level" class="promotion-card">
+          <view class="promotion-list-row"><text class="promotion-heading">{{item.name}}</text><text class="promotion-value">¥{{item.priceText}}</text></view>
+          <view wx:if="{{item.firstRateBpsText}}" class="promotion-stat-row">
+            <view><text class="promotion-value">{{item.firstRateBpsText}}</text><text class="promotion-label">首单佣金</text></view>
+            <view><text class="promotion-value">{{item.repeatRateBpsText}}</text><text class="promotion-label">复购佣金</text></view>
+            <view><text class="promotion-value">{{item.dividendRateBpsText}}</text><text class="promotion-label">分红计提</text></view>
+          </view>
+          <text wx:if="{{item.discountBps && item.discountBps < 10000}}" class="promotion-note">商城适用折扣以结算页为准</text>
+          <view wx:if="{{item.level === profile.promoterLevel}}" class="promotion-tag">当前等级</view>
+          <view wx:elif="{{item.upgradeAmount > 0}}" class="promotion-button" data-level="{{item.level}}" bindtap="openTier" aria-role="button" aria-label="开通{{item.name}}">补差价开通 ¥{{item.upgradeAmountText}}</view>
+        </view>
+        <empty-state wx:if="{{!tierList.length && !sectionError}}" icon="/assets/icons/lucide/badge-percent.svg" title="暂无等级信息" description="请稍后重试" />
+        <view class="promotion-card">
+          <text class="promotion-heading">开通记录</text>
+          <view wx:for="{{purchaseOrders}}" wx:key="orderNo" class="promotion-purchase-row">
+            <view class="promotion-list-row">
+              <view class="promotion-list-main">
+                <text class="promotion-heading">{{item.levelName}}</text>
+                <text class="promotion-label">{{item.orderNo}}</text>
+                <text class="promotion-label">{{item.statusLabel}}</text>
+              </view>
+              <text class="promotion-value">¥{{item.amountText}}</text>
+            </view>
+            <view wx:if="{{item.refundable && item.payStatus === 'PAID'}}" class="promotion-button promotion-button--secondary" data-order-no="{{item.orderNo}}" bindtap="requestRefund" aria-role="button" aria-label="申请开通费整单退款">{{refundingOrderNo === item.orderNo ? '处理中' : '申请整单退款'}}</view>
+          </view>
+          <text wx:if="{{!purchaseOrders.length && !purchaseLoading && !sectionError}}" class="promotion-note">暂无开通记录</text>
+          <view wx:if="{{purchaseMore}}" class="promotion-button promotion-button--secondary" bindtap="morePurchases" aria-role="button" aria-label="加载更多开通记录">{{purchaseLoading ? '加载中' : '加载更多'}}</view>
+        </view>
+      </block>
+      <block wx:elif="{{tab === 'income'}}">
+        <view wx:if="{{summary}}" class="promotion-card promotion-identity">
+          <text class="promotion-label">可提现余额（元）</text>
+          <text class="promotion-amount">{{summary.withdrawableBalanceText}}</text>
+          <text class="promotion-label">账面可用余额 ¥{{summary.availableBalanceText}}</text>
+          <text wx:if="{{summary.pendingChannelAmount > 0}}" class="promotion-note">待渠道清算 ¥{{summary.pendingChannelAmountText}}，资金确认后方可提现。</text>
+          <view class="promotion-stat-row">
+            <view><text class="promotion-value">{{summary.totalIncomeText}}</text><text class="promotion-label">累计收益</text></view>
+            <view><text class="promotion-value">{{summary.frozenBalanceText}}</text><text class="promotion-label">冻结余额</text></view>
+          </view>
+          <view class="promotion-stat-row">
+            <view><text class="promotion-value">{{summary.commissionIncomeText}}</text><text class="promotion-label">归属佣金</text></view>
+            <view><text class="promotion-value">{{summary.regionIncomeText}}</text><text class="promotion-label">区域奖励</text></view>
+            <view><text class="promotion-value">{{summary.dividendIncomeText}}</text><text class="promotion-label">加权分红</text></view>
+          </view>
+          <text class="promotion-label">累计已提现 ¥{{summary.totalWithdrawnText}}</text>
+        </view>
+        <view wx:if="{{summary}}" class="promotion-card">
+          <text class="promotion-heading">申请提现</text>
+          <view wx:for="{{channels}}" wx:key="fundChannel" class="promotion-list-row" data-channel="{{item.fundChannel}}" bindtap="selectFundChannel" aria-role="button" aria-label="选择{{item.label}}提现渠道">
+            <text class="promotion-heading">{{fundChannel === item.fundChannel ? '已选 ' : ''}}{{item.label}}</text>
+            <text class="promotion-label">{{item.enabled ? '可提 ¥' + item.amountText : '暂不支持提现'}} · 冻结 ¥{{item.frozenText}}</text>
+          </view>
+          <view class="promotion-amount-row">
+            <input class="promotion-input promotion-input--amount" type="digit" value="{{amountInput}}" placeholder="请输入金额（元）" bindinput="handleAmount" aria-label="提现金额" />
+            <view class="promotion-link" bindtap="fillAll" aria-role="button" aria-label="全部提现">全部</view>
+          </view>
+          <view class="promotion-button" bindtap="submitWithdraw" aria-role="button" aria-label="提交提现申请">{{withdrawing ? '提交中' : '提交提现'}}</view>
+          <text class="promotion-note">提现申请由运营审核，收款资料须符合实际出款要求。</text>
+          <view wx:if="{{summary.subjectId}}" class="promotion-list-row promotion-payout-links">
+            <text class="promotion-link" bindtap="openOnboard" aria-role="button" aria-label="提现入驻">提现入驻</text>
+            <text class="promotion-link" bindtap="openSettleCard" aria-role="button" aria-label="结算银行卡">结算银行卡</text>
+          </view>
+        </view>
+        <view class="promotion-card promotion-tabs promotion-subtabs">
+          <view class="promotion-tab {{incomeTab === 'flows' ? 'is-active' : ''}}" data-tab="flows" bindtap="selectIncomeTab" aria-role="button" aria-label="资金流水">资金流水</view>
+          <view class="promotion-tab {{incomeTab === 'dividends' ? 'is-active' : ''}}" data-tab="dividends" bindtap="selectIncomeTab" aria-role="button" aria-label="每日分红">每日分红</view>
+          <view class="promotion-tab {{incomeTab === 'withdrawals' ? 'is-active' : ''}}" data-tab="withdrawals" bindtap="selectIncomeTab" aria-role="button" aria-label="提现记录">提现记录</view>
+        </view>
+        <block wx:if="{{incomeTab === 'flows'}}">
+          <view wx:for="{{flows}}" wx:key="id" class="promotion-card promotion-list-row">
+            <view class="promotion-list-main"><text class="promotion-heading">{{item.label}}</text><text class="promotion-label">{{item.createTime}}</text><text wx:if="{{item.orderNo}}" class="promotion-label">{{item.orderNo}}</text><text wx:if="{{item.remark}}" class="promotion-note">{{item.remark}}</text></view>
+            <view><text class="promotion-value">{{item.direction === 'OUT' || item.direction === 'DEBIT' ? '-' : item.direction === 'IN' || item.direction === 'CREDIT' ? '+' : ''}}¥{{item.amountText}}</text><text class="promotion-label">余额 {{item.balanceAfterText}}</text></view>
+          </view>
+          <empty-state wx:if="{{!flows.length && !listLoading && !sectionError}}" icon="/assets/icons/lucide/wallet.svg" title="暂无资金流水" description="收益到账后将在这里显示" />
+        </block>
+        <block wx:elif="{{incomeTab === 'dividends'}}">
+          <view wx:for="{{dividends}}" wx:key="id" class="promotion-card promotion-list-row">
+            <view class="promotion-list-main"><text class="promotion-heading">{{item.statDate}} · {{item.levelName}}</text><text class="promotion-label">有效订单业绩 ¥{{item.performanceText}}</text><text class="promotion-note">{{item.statusLabel}}</text><text wx:if="{{item.fundingLabel}}" class="promotion-tag">{{item.fundingLabel}}</text><text wx:if="{{item.yeepayConfirmedAmount > 0}}" class="promotion-note">易宝已确认 ¥{{item.yeepayConfirmedAmountText}}</text><text wx:if="{{item.pendingChannelAmount > 0}}" class="promotion-note">待渠道清算 ¥{{item.pendingChannelAmountText}}</text><text wx:if="{{item.pendingReturnAmount > 0}}" class="promotion-note">待渠道退回 ¥{{item.pendingReturnAmountText}}</text></view>
+            <text class="promotion-value">¥{{item.amountText}}</text>
+          </view>
+          <empty-state wx:if="{{!dividends.length && !listLoading && !sectionError}}" icon="/assets/icons/lucide/wallet.svg" title="暂无每日分红" description="分红结算后将在这里显示" />
+        </block>
+        <block wx:else>
+          <view wx:for="{{withdrawals}}" wx:key="id" class="promotion-card promotion-list-row">
+            <view class="promotion-list-main"><text class="promotion-heading">{{item.statusLabel}}</text><text class="promotion-label">{{item.withdrawNo}}</text><text class="promotion-label">{{item.applyTime || item.createTime}}</text><text wx:if="{{item.fundChannel}}" class="promotion-label">{{item.fundChannel === 'YEEPAY' ? '易宝结算卡' : item.fundChannel === 'WXPAY' ? '微信零钱' : item.fundChannel}}</text><text wx:if="{{item.status === 'PAID' && item.actualReceivedAmount != null}}" class="promotion-label">实到 ¥{{item.actualReceivedAmountText}} · 手续费 ¥{{item.feeText}}</text><text wx:if="{{item.failureReason}}" class="promotion-note">{{item.failureReason}}</text></view>
+            <text class="promotion-value">¥{{item.amountText}}</text>
+          </view>
+          <empty-state wx:if="{{!withdrawals.length && !listLoading && !sectionError}}" icon="/assets/icons/lucide/wallet.svg" title="暂无提现记录" description="提交提现申请后可查看审核和出款状态" />
+        </block>
+        <view wx:if="{{incomeMore}}" class="promotion-button promotion-button--secondary" bindtap="moreIncome" aria-role="button" aria-label="加载更多收益明细">{{listLoading ? '加载中' : '加载更多'}}</view>
+      </block>
+    </view>
+  </scroll-view>
+</view>

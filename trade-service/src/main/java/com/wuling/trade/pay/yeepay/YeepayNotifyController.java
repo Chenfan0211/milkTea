@@ -40,6 +40,7 @@ public class YeepayNotifyController {
     private final YeepayNotifyService notifyService;
     private final PayoutResultForwarder forwarder;
     private final ObjectMapper objectMapper;
+    private YeepaySettleService settleService;
 
     public YeepayNotifyController(YeepayNotifyService notifyService,
                                    PayoutResultForwarder forwarder,
@@ -47,6 +48,11 @@ public class YeepayNotifyController {
         this.notifyService = notifyService;
         this.forwarder = forwarder;
         this.objectMapper = objectMapper;
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired
+    void setSettleService(YeepaySettleService settleService) {
+        this.settleService = settleService;
     }
 
     /**
@@ -155,11 +161,17 @@ public class YeepayNotifyController {
                 log.warn("易宝结算通知缺少 settleRequestNo plaintext={}", plaintext);
                 return ResponseEntity.ok("SUCCESS");
             }
-            // settleRequestNo 即提现单号（server 侧的约定）
             boolean success = "SUCCESS".equalsIgnoreCase(status);
-            String failReason = success ? null : text(root, "failReason");
-            forwarder.forward(settleRequestNo, success,
-                    failReason == null ? "易宝结算失败" : failReason);
+            if (!success && !"SETTLE_FAIL".equalsIgnoreCase(status)) {
+                return ResponseEntity.ok("SUCCESS");
+            }
+            // 通知可能包含部分结算或冲退，按商户及原请求号查证完整到账明细后收敛。
+            if (settleService == null || merchantNo == null) return ResponseEntity.ok("FAIL");
+            String callbackParent=text(root,"parentMerchantNo");
+            if (callbackParent!=null && !settleService.matchesParent(callbackParent)) return ResponseEntity.ok("FAIL");
+            YeepaySettleService.SettleQueryResult result = settleService.queryRecords(merchantNo, settleRequestNo);
+            if (result == null || !status.equalsIgnoreCase(result.status())) return ResponseEntity.ok("FAIL");
+            forwarder.forward(settleRequestNo, success, result.message(), "YEEPAY", result.amountFen(), merchantNo,result.actualReceivedFen(),result.feeFen(),result.providerSettlementNo(),settleService.currentParentMerchantNo());
             log.info("易宝结算通知 merchantNo={} requestNo={} status={}",
                     merchantNo, settleRequestNo, status);
             return ResponseEntity.ok("SUCCESS");

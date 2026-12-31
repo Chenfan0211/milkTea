@@ -7,6 +7,16 @@ function order(overrides: Partial<MallOrder>): MallOrder {
   return { id: 1, orderNo: 'MO1', orderType: 'MALL', status: 'COMPLETED', userId: 10, paidAmount: 1300, ...overrides };
 }
 
+test('uses the original posted net settlement after a refund completed before receipt', () => {
+  const view = describeMallSplit(
+    order({
+      paidAmount: 1500,
+      split: { snapshotNo: 'NET', fundingPaidAmount: 1000, platformShare: 400, costTotal: 500, leaderShare: 100 }
+    })
+  );
+  assert.equal(view.totalCheck, true);
+});
+
 test('leader buyer keeps own ID and gets no commission', () => {
   const view = describeMallSplit(
     order({
@@ -86,4 +96,52 @@ test('historical mall snapshot includes legacy parties in conservation check', (
   );
   assert.equal(view.totalCheck, true);
   assert.equal(view.legacy, 200);
+});
+
+test('new promotion snapshot displays owner, first-order rate source and separate reward amounts', () => {
+  const view = describeMallSplit(
+    order({
+      paidAmount: 10000,
+      promotionRuleVersion: 1,
+      promotionOwnerUserId: 7,
+      promotionOwnerSubjectId: 8,
+      promotionFirstOrder: true,
+      promotionCommission: 2000,
+      promotionRegionReward: 50,
+      split: {
+        snapshotNo: 'PROM1',
+        platformShare: 3450,
+        costTotal: 4500,
+        leaderShare: 2050,
+        promotionCommission: 2000,
+        promotionRegionReward: 50,
+        refundPromotionCommission: 800,
+        refundPromotionRegionReward: 20,
+        netPromotionCommission: 1200,
+        netPromotionRegionReward: 30
+      }
+    })
+  );
+  assert.equal(view.attribution, '直属粉丝归属');
+  assert.equal(view.ownershipUserId, '7');
+  assert.equal(view.orderType, '首单');
+  assert.deepEqual(view.commission, { original: 2000, refunded: 800, net: 1200 });
+  assert.deepEqual(view.region, { original: 50, refunded: 20, net: 30 });
+  assert.equal(view.totalCheck, true);
+});
+
+test('new uncompleted orders do not show estimated commission as settled', () => {
+  const view = describeMallSplit(
+    order({
+      status: 'PAID',
+      promotionRuleVersion: 2,
+      promotionCommission: 2000,
+      promotionRegionReward: 50,
+      split: null
+    })
+  );
+  assert.equal(view.attribution, '自然流量（无归属）');
+  assert.equal(view.orderType, '收货后判定');
+  assert.equal(view.commission.original, null);
+  assert.equal(view.totalCheck, null);
 });

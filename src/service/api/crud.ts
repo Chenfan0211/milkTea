@@ -281,14 +281,34 @@ export async function adminApplyWithdraw(
   userId: number,
   subjectId: number,
   roleType: string,
-  amount: number
+  amount: number,
+  fundChannel?: string,
+  clientRequestId?: string
 ): Promise<any> {
   const res = await request<any>({
     url: '/api/v1/admin/finance/withdrawals/apply',
     method: 'post',
-    params: { userId, subjectId, roleType, amount }
+    params: { userId, subjectId, roleType, amount, fundChannel, clientRequestId }
   });
   return unwrap<any>(res);
+}
+
+export interface WithdrawalChannel {
+  fundChannel: string;
+  availableAmount: number;
+  enabled: boolean;
+}
+export async function fetchWithdrawalChannels(
+  userId: number,
+  subjectId: number,
+  roleType: string
+): Promise<WithdrawalChannel[]> {
+  return unwrap(
+    await request<WithdrawalChannel[]>({
+      url: '/api/v1/admin/finance/withdrawals/balance',
+      params: { userId, subjectId, roleType }
+    })
+  );
 }
 
 /** 提现审核（后台）：approve=true 通过，false 驳回 */

@@ -2,6 +2,7 @@ package com.wuling.trade.service;
 
 import com.wuling.trade.entity.BalancePayIntent;
 import com.wuling.trade.entity.Order;
+import com.wuling.trade.entity.Payment;
 import com.wuling.trade.mapper.BalancePayIntentMapper;
 import com.wuling.trade.mapper.OrderMapper;
 import com.wuling.trade.mapper.PaymentMapper;
@@ -48,6 +49,7 @@ class BalancePayReconcileSafetyTest {
         intent.setCreateTime(LocalDateTime.now().minusMinutes(5));
         order = new Order(); order.setId(2L); order.setOrderNo(intent.getOrderNo());
         order.setStatus(OrderService.STATUS_CREATED); order.setUserId(9L);
+        order.setPaidAmount(1L); order.setPayChannel("STORED_VALUE");
         when(intents.selectList(any())).thenAnswer(call ->
                 BalancePayIntent.STATUS_PENDING.equals(intent.getStatus()) ? List.of(intent) : List.of());
         when(intents.selectOne(any())).thenReturn(intent);
@@ -56,8 +58,13 @@ class BalancePayReconcileSafetyTest {
             return 1;
         });
         when(orders.selectOne(any())).thenReturn(order);
-        when(payments.selectCount(any())).thenReturn(1L);
-        when(balance.hasSuccessfulPay("PAY:MO-RECONCILE")).thenReturn(true);
+        when(payments.selectList(any())).thenAnswer(call->{
+            if(OrderService.STATUS_CREATED.equals(order.getStatus()))return List.of();
+            Payment payment=new Payment();payment.setOrderId(2L);payment.setAmount(1L);payment.setChannel("STORED_VALUE");payment.setStandardStatus("PAID");
+            return List.of(payment);
+        });
+        when(balance.confirmPayAttempt(9L,1L,"PAY:MO-RECONCILE",1L)).thenReturn(true);
+        when(balance.compensatePayAttempt(9L,1L,"PAY:MO-RECONCILE",1L)).thenReturn("COMPENSATED");
         job = new BalancePayReconcileJob(intents, orders, payments, balance, true);
     }
 
@@ -65,27 +72,27 @@ class BalancePayReconcileSafetyTest {
         order.setStatus(OrderService.STATUS_SHIPPED);
         job.reconcile();
         assertEquals(BalancePayIntent.STATUS_DONE, intent.getStatus());
-        verify(balance, never()).refund(anyLong(), anyLong(), anyString(), any());
+        verify(balance, never()).compensatePayAttempt(anyLong(), anyLong(), anyString(), anyLong());
     }
 
     @Test void alreadyRefundedOrderWithPaymentCannotReceiveSecondCompensationRefund() {
         order.setStatus(OrderService.STATUS_REFUNDED);
         job.reconcile();
         assertEquals(BalancePayIntent.STATUS_DONE, intent.getStatus());
-        verify(balance, never()).refund(anyLong(), anyLong(), anyString(), any());
+        verify(balance, never()).compensatePayAttempt(anyLong(), anyLong(), anyString(), anyLong());
     }
 
     @Test void insufficientBalanceFollowedBySweepStillAllowsSameOrderPaymentRegistration() {
-        when(balance.hasSuccessfulPay("PAY:MO-RECONCILE")).thenReturn(false);
+        when(balance.compensatePayAttempt(9L,1L,"PAY:MO-RECONCILE",1L)).thenReturn("NO_DEBIT");
         when(intents.insert(any(BalancePayIntent.class))).thenThrow(new DuplicateKeyException("same order"));
         job.reconcile();
         assertEquals(BalancePayIntent.STATUS_NO_DEBIT, intent.getStatus());
         job.reconcile();
-        verify(balance, times(1)).hasSuccessfulPay("PAY:MO-RECONCILE");
+        verify(balance,times(1)).compensatePayAttempt(9L,1L,"PAY:MO-RECONCILE",1L);
         BalancePayIntentService registrations = new BalancePayIntentService(intents);
         BalancePayIntent retry = assertDoesNotThrow(() -> registrations.register("MO-RECONCILE", 9L, 1L));
         assertEquals(BalancePayIntent.STATUS_PENDING, retry.getStatus());
-        verify(balance, never()).refund(anyLong(), anyLong(), anyString(), any());
+        assertEquals(2L,retry.getAttemptEpoch());
     }
 
     @Test void compensatedRealDebitCannotBeReopenedAsFreePayment() {
@@ -134,7 +141,7 @@ class BalancePayReconcileSafetyTest {
             reconciliation.get(5, TimeUnit.SECONDS);
             assertEquals(BalancePayIntent.STATUS_DONE, intent.getStatus());
             assertEquals(1, transactions.commits);
-            verify(balance, never()).refund(anyLong(), anyLong(), anyString(), any());
+            verify(balance, never()).compensatePayAttempt(anyLong(), anyLong(), anyString(), anyLong());
         } finally {
             if (databaseOrderLock.isHeldByCurrentThread()) databaseOrderLock.unlock();
             executor.shutdownNow();
@@ -149,17 +156,22 @@ class BalancePayReconcileSafetyTest {
             assertTrue(query.getSqlSegment().toLowerCase().contains("for update"));
             return order;
         });
-        when(balance.hasSuccessfulPay("PAY:MO-RECONCILE")).thenAnswer(call -> {
-            assertTrue(TransactionSynchronizationManager.isActualTransactionActive()); return true;
-        });
-        doAnswer(call -> {
+        when(balance.compensatePayAttempt(9L,1L,"PAY:MO-RECONCILE",1L)).thenAnswer(call -> {
             assertTrue(TransactionSynchronizationManager.isActualTransactionActive());
             assertEquals(0, transactions.commits, "order lock must survive until remote compensation completes");
-            return null;
-        }).when(balance).refund(eq(9L), eq(1L), eq("COMP:MO-RECONCILE"), isNull());
+            return "COMPENSATED";
+        });
         new BalancePayReconcileJob(intents, orders, payments, balance, true, transactions).reconcile();
         assertEquals(BalancePayIntent.STATUS_COMPENSATED, intent.getStatus());
         assertEquals(1, transactions.commits);
+    }
+
+    @Test void paidOrderWithCompensatedOrDifferentDebitMustNotReceiveAnotherRefundOrMarkDone(){
+        order.setStatus(OrderService.STATUS_PAID);
+        when(balance.confirmPayAttempt(9L,1L,"PAY:MO-RECONCILE",1L)).thenReturn(false);
+        job.reconcile();
+        assertEquals(BalancePayIntent.STATUS_REVIEW,intent.getStatus());
+        verify(balance,never()).compensatePayAttempt(anyLong(),anyLong(),anyString(),anyLong());
     }
 
     private static class CountingTransactions extends AbstractPlatformTransactionManager {

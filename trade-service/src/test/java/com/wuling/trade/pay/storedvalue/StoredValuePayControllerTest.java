@@ -6,7 +6,6 @@ import com.wuling.common.exception.BusinessException;
 import com.wuling.security.CurrentUser;
 import com.wuling.trade.pay.wxpay.WxPayPrepayResult;
 import com.wuling.trade.port.UserQueryPort;
-import com.wuling.trade.service.PaymentGatewayResolver;
 import com.wuling.trade.service.PaymentService;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -31,14 +30,12 @@ class StoredValuePayControllerTest {
 
     private StoredValueOrderPort orderPort;
     private PaymentService paymentService;
-    private PaymentGatewayResolver gatewayResolver;
     private UserQueryPort userQueryPort;
 
     @BeforeEach
     void setUp() {
         orderPort = mock(StoredValueOrderPort.class);
         paymentService = mock(PaymentService.class);
-        gatewayResolver = mock(PaymentGatewayResolver.class);
         userQueryPort = mock(UserQueryPort.class);
         CurrentUser.set(USER_ID);
     }
@@ -51,7 +48,7 @@ class StoredValuePayControllerTest {
     @Test
     void demoMockMarksPaidAndReturnsEmptyPaymentParams() {
         when(orderPort.findByOrderNo(ORDER_NO)).thenReturn(order(USER_ID, AMOUNT, "UNPAID"));
-        when(gatewayResolver.isMockChannel()).thenReturn(true);
+        when(paymentService.storedValueCollectChannel(ORDER_NO)).thenReturn("MOCK");
 
         Result<WxPayPrepayResult> result = controller(true).prepay(Map.of("orderNo", ORDER_NO));
 
@@ -62,7 +59,7 @@ class StoredValuePayControllerTest {
     @Test
     void alreadyPaidDemoOrderReturnsSuccessWithoutMarkingPaidAgain() {
         when(orderPort.findByOrderNo(ORDER_NO)).thenReturn(order(USER_ID, AMOUNT, "PAID"));
-        when(gatewayResolver.isMockChannel()).thenReturn(true);
+        when(paymentService.storedValueCollectChannel(ORDER_NO)).thenReturn("MOCK");
 
         Result<WxPayPrepayResult> result = controller(true).prepay(Map.of("orderNo", ORDER_NO));
 
@@ -73,7 +70,7 @@ class StoredValuePayControllerTest {
     @Test
     void disabledDemoSwitchKeepsExistingMockBehaviorWithoutMarkingPaid() {
         when(orderPort.findByOrderNo(ORDER_NO)).thenReturn(order(USER_ID, AMOUNT, "UNPAID"));
-        when(gatewayResolver.isMockChannel()).thenReturn(true);
+        when(paymentService.storedValueCollectChannel(ORDER_NO)).thenReturn("MOCK");
 
         Result<WxPayPrepayResult> result = controller(false).prepay(Map.of("orderNo", ORDER_NO));
 
@@ -85,7 +82,7 @@ class StoredValuePayControllerTest {
     void wxpayChannelKeepsExistingPrepayFlowEvenWhenDemoSwitchIsEnabled() {
         WxPayPrepayResult prepayResult = new WxPayPrepayResult();
         when(orderPort.findByOrderNo(ORDER_NO)).thenReturn(order(USER_ID, AMOUNT, "UNPAID"));
-        when(gatewayResolver.isMockChannel()).thenReturn(false);
+        when(paymentService.storedValueCollectChannel(ORDER_NO)).thenReturn("WXPAY");
         when(userQueryPort.findOpenid(USER_ID)).thenReturn("openid-7");
         when(paymentService.prepayStoredValue(ORDER_NO, AMOUNT, "openid-7", "会员储值"))
                 .thenReturn(prepayResult);
@@ -123,7 +120,7 @@ class StoredValuePayControllerTest {
 
     private StoredValuePayController controller(boolean demoEnabled) {
         return new StoredValuePayController(
-                orderPort, paymentService, gatewayResolver, userQueryPort, demoEnabled);
+                orderPort, paymentService, userQueryPort, demoEnabled);
     }
 
     private StoredValueOrderPort.StoredValueOrderView order(Long userId, Long amount, String status) {

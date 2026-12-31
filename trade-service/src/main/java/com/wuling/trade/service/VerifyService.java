@@ -17,6 +17,7 @@ import com.wuling.trade.port.ProductQueryPort;
 
 import com.wuling.common.mq.MqConstants;
 import com.wuling.common.mq.event.OrderVerifiedEvent;
+import com.wuling.common.mq.event.SplitRuleSnapshot;
 import com.wuling.common.outbox.OutboxService;
 import com.wuling.trade.mapper.OrderMapper;
 import com.wuling.trade.mapper.VerifyRecordMapper;
@@ -104,6 +105,9 @@ public class VerifyService {
 
         List<OrderItem> items = orderItemMapper.selectList(new LambdaQueryWrapper<OrderItem>()
                 .eq(OrderItem::getOrderId, order.getId()));
+        if (items.isEmpty() && order.getPaidAmount()!=null && order.getPaidAmount()>0) {
+            throw new BusinessException(ResultCode.BAD_REQUEST,"原支付订单缺少核销商品明细，暂不能核销");
+        }
 
         orderService.markVerified(order, LocalDateTime.now());
 
@@ -124,22 +128,29 @@ public class VerifyService {
         // 若不下发 quantity，finance 侧会按 1 件计算，导致成本合计漏算、
         // 平台提成少扣，平台剩余被高估，故此处把明细件数一并带出。
         List<OrderVerifiedEvent.Line> lineItems = new ArrayList<>();
+        SplitRuleSnapshot ruleSnapshot=null;
+        if (StringUtils.hasText(order.getSplitRuleSnapshot())) {
+            try {ruleSnapshot=new com.fasterxml.jackson.databind.ObjectMapper().readValue(order.getSplitRuleSnapshot(),SplitRuleSnapshot.class);}
+            catch (Exception ex) {throw new IllegalStateException("原订单分账规则快照损坏",ex);}
+            if (ruleSnapshot==null || ruleSnapshot.getRuleId()==null || !java.util.Objects.equals(order.getSplitRuleId(),ruleSnapshot.getRuleId())) throw new IllegalStateException("订单与分账规则快照不一致");
+        }
         Long firstProductId = null;
         int totalQuantity = 0;
         for (OrderItem item : items) {
-            ProductQueryPort.ProductView product = productQueryPort.findProduct(item.getProductId());
-            if (product == null) {
-                throw new BusinessException(ResultCode.NOT_FOUND, "商品不存在: " + item.getProductId());
-            }
-            if (firstProductId == null) {
-                firstProductId = product.getId();
+            boolean snapshotComplete=item.getSupplierSubjectId()!=null && item.getCostPrice()!=null && item.getPlatformCommission()!=null;
+            if (ruleSnapshot!=null && !snapshotComplete) throw new IllegalStateException("新订单缺少商品资金快照: "+item.getProductId());
+            ProductQueryPort.ProductView product=null;
+            if (!snapshotComplete || ruleSnapshot==null && order.getSplitRuleId()==null && firstProductId==null) {
+                product=productQueryPort.findProduct(item.getProductId());
+                if (product==null) throw new BusinessException(ResultCode.NOT_FOUND,"历史订单商品凭证无法核对: "+item.getProductId());
+                if (firstProductId==null) firstProductId=product.getId();
             }
             int quantity = item.getQuantity() == null || item.getQuantity() <= 0 ? 1 : item.getQuantity();
             totalQuantity += quantity;
             long lineAmount = item.getSubTotal() == null ? 0L : item.getSubTotal();
             lineItems.add(new OrderVerifiedEvent.Line(
-                    product.getSupplierSubjectId(), lineAmount,
-                    product.getPlatformCommission(), product.getCostPrice(),
+                    item.getSupplierSubjectId()!=null?item.getSupplierSubjectId():product.getSupplierSubjectId(), lineAmount,
+                    item.getPlatformCommission()!=null?item.getPlatformCommission():product.getPlatformCommission(), item.getCostPrice()!=null?item.getCostPrice():product.getCostPrice(),
                     quantity));
         }
 
@@ -158,6 +169,8 @@ public class VerifyService {
         event.setStoreSubjectId(order.getStoreSubjectId());
         event.setChannelSubjectId(order.getChannelSubjectId());
         event.setFirstProductId(firstProductId);
+        event.setSplitRuleId(order.getSplitRuleId());
+        event.setSplitRuleSnapshot(ruleSnapshot);
         event.setPlatformCommission(0L);
         event.setLines(lineItems);
         outboxService.enqueue(

@@ -78,7 +78,7 @@ class MallPaymentTransactionTest {
         });
         paymentMapper = mapper(PaymentMapper.class, (method, args) -> switch (method) {
             case "selectOne", "selectCanonicalOrderPayment" -> copy(memory.payment, Payment.class);
-            case "selectById" -> memory.allPayments().stream()
+            case "selectById", "selectByIdForUpdate" -> memory.allPayments().stream()
                     .filter(row -> row.getId().equals(args[0])).findFirst()
                     .map(row -> copy(row, Payment.class)).orElse(null);
             case "selectPayingBatch" -> memory.allPayments().stream()

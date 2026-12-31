@@ -7,6 +7,11 @@ import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.bind.annotation.RequestHeader;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.HttpStatus;
+import org.springframework.web.server.ResponseStatusException;
+import com.wuling.common.security.InternalFundsSigner;
 
 import java.util.HashMap;
 import java.util.List;
@@ -32,6 +37,10 @@ public class YeepayInternalController {
     private final YeepayDivideService divideService;
     private final YeepaySettleService settleService;
     private final YeepayProperties properties;
+    private String callbackSecret;
+
+    @Value("${app.pay.callback-secret:}")
+    void setCallbackSecret(String secret) { callbackSecret=secret; }
 
     public YeepayInternalController(YeepayOnboardService onboardService,
                                     YeepaySettleCardService settleCardService,
@@ -80,34 +89,47 @@ public class YeepayInternalController {
 
     /** 绑定结算卡。 */
     @PostMapping("/settle-card")
-    public Map<String, Object> settleCard(@RequestBody Map<String, Object> body) {
+    public Map<String, Object> settleCard(@RequestBody Map<String, Object> body,
+                                          @RequestHeader(value=InternalFundsSigner.TIMESTAMP_HEADER,required=false) String timestamp,
+                                          @RequestHeader(value=InternalFundsSigner.SIGNATURE_HEADER,required=false) String signature) {
+        String action="/internal/yeepay/settle-card";
+        authorize(action,body,timestamp,signature);
         YeepaySettleCardService.BindResult result = settleCardService.bind(
                 str(body, "merchantNo"), str(body, "bankCardType"), str(body, "accountNo"),
                 str(body, "bankCode"), str(body, "branchCode"));
-        return Map.of(
+        return InternalFundsSigner.signedResponse(callbackSecret,action,signature,Map.of(
                 "accepted", result.accepted(),
                 "settleCardId", nvl(result.settleCardId()),
-                "failReason", nvl(result.failReason()));
+                "failReason", nvl(result.failReason()),"unknown",result.unknown()));
     }
 
     /** 订单分账。 */
     @PostMapping("/divide")
     @SuppressWarnings("unchecked")
-    public Map<String, Object> divide(@RequestBody Map<String, Object> body) {
-        List<Map<String, Object>> raw = (List<Map<String, Object>>) body.get("receivers");
-        List<YeepayDivideService.DivideReceiver> receivers = raw == null ? List.of()
-                : raw.stream()
-                .map(item -> new YeepayDivideService.DivideReceiver(
-                        String.valueOf(item.get("ledgerNo")),
-                        ((Number) item.get("amountFen")).longValue(),
-                        item.get("description") == null ? null : String.valueOf(item.get("description"))))
-                .toList();
+    public Map<String, Object> divide(@RequestBody Map<String, Object> body,
+                                     @RequestHeader(value=InternalFundsSigner.TIMESTAMP_HEADER,required=false) String timestamp,
+                                     @RequestHeader(value=InternalFundsSigner.SIGNATURE_HEADER,required=false) String signature) {
+        String action="/internal/yeepay/divide";
+        authorize(action,body,timestamp,signature);
+        List<YeepayDivideService.DivideReceiver> receivers=receivers(body);
+        String merchant=resolveMerchantNo(body);
+        if (!merchant.equals(properties.getPlatformMerchantNo())) throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"原出资商户与当前允许新增划转的商户不一致");
         YeepayDivideService.DivideResult result = divideService.apply(
-                str(body, "orderId"), resolveMerchantNo(body),
-                str(body, "divideRequestId"), receivers);
+                required(body,"orderId"), merchant, required(body,"divideRequestId"), receivers);
         // 透传明细：调用方需要 divideDetailNo 回写结算记录，
         // 否则部分分账场景无法做退款归集。
-        List<Map<String, Object>> details = result.details().stream()
+        List<Map<String, Object>> details = details(result.details());
+        Map<String, Object> response = new HashMap<>();
+        response.put("accepted", result.accepted());
+        response.put("status", nvl(result.status()));
+        response.put("uniqueDivideNo", nvl(result.uniqueDivideNo()));
+        response.put("failReason", nvl(result.failReason()));
+        response.put("details", details);
+        return InternalFundsSigner.signedResponse(callbackSecret,action,signature,response);
+    }
+
+    private List<Map<String,Object>> details(List<YeepayDivideService.DetailItem> values) {
+        return values.stream()
                 .map(d -> {
                     Map<String, Object> item = new HashMap<>();
                     item.put("ledgerNo", nvl(d.ledgerNo()));
@@ -117,24 +139,20 @@ public class YeepayInternalController {
                     return item;
                 })
                 .toList();
-        Map<String, Object> response = new HashMap<>();
-        response.put("accepted", result.accepted());
-        response.put("status", nvl(result.status()));
-        response.put("uniqueDivideNo", nvl(result.uniqueDivideNo()));
-        response.put("failReason", nvl(result.failReason()));
-        response.put("details", details);
-        return response;
     }
 
     /** 完结分账（平台份额落回余额）。 */
     @PostMapping("/divide/complete")
-    public Map<String, Object> divideComplete(@RequestBody Map<String, Object> body) {
+    public Map<String, Object> divideComplete(@RequestBody Map<String, Object> body,
+                                             @RequestHeader(value=InternalFundsSigner.TIMESTAMP_HEADER,required=false) String timestamp,
+                                             @RequestHeader(value=InternalFundsSigner.SIGNATURE_HEADER,required=false) String signature) {
+        String action="/internal/yeepay/divide/complete";authorize(action,body,timestamp,signature);
         YeepayDivideService.DivideResult result = divideService.complete(
-                str(body, "orderId"), resolveMerchantNo(body));
-        return Map.of(
+                required(body,"orderId"), resolveMerchantNo(body));
+        return InternalFundsSigner.signedResponse(callbackSecret,action,signature,Map.of(
                 "accepted", result.accepted(),
                 "status", nvl(result.status()),
-                "failReason", nvl(result.failReason()));
+                "failReason", nvl(result.failReason())));
     }
 
     /**
@@ -145,40 +163,41 @@ public class YeepayInternalController {
      */
     @PostMapping("/divide/back")
     @SuppressWarnings("unchecked")
-    public Map<String, Object> divideBack(@RequestBody Map<String, Object> body) {
-        List<Map<String, Object>> raw = (List<Map<String, Object>>) body.get("receivers");
-        List<YeepayDivideService.DivideReceiver> receivers = raw == null ? List.of()
-                : raw.stream()
-                .map(item -> new YeepayDivideService.DivideReceiver(
-                        String.valueOf(item.get("ledgerNo")),
-                        ((Number) item.get("amountFen")).longValue(),
-                        item.get("description") == null ? null : String.valueOf(item.get("description"))))
-                .toList();
+    public Map<String, Object> divideBack(@RequestBody Map<String, Object> body,
+                                         @RequestHeader(value=InternalFundsSigner.TIMESTAMP_HEADER,required=false) String timestamp,
+                                         @RequestHeader(value=InternalFundsSigner.SIGNATURE_HEADER,required=false) String signature) {
+        String action="/internal/yeepay/divide/back";authorize(action,body,timestamp,signature);
+        List<YeepayDivideService.DivideReceiver> receivers=receivers(body);
         YeepayDivideService.DivideResult result = divideService.divideBack(
-                str(body, "orderId"), resolveMerchantNo(body),
-                str(body, "divideBackRequestId"), receivers);
-        return Map.of(
+                required(body,"orderId"), resolveMerchantNo(body),
+                required(body,"divideBackRequestId"), receivers);
+        return InternalFundsSigner.signedResponse(callbackSecret,action,signature,Map.of(
                 "accepted", result.accepted(),
                 "status", nvl(result.status()),
-                "failReason", nvl(result.failReason()));
+                "failReason", nvl(result.failReason())));
     }
 
     /** 查询分账结果。 */
     @PostMapping("/divide/query")
-    public Map<String, Object> divideQuery(@RequestBody Map<String, Object> body) {
+    public Map<String, Object> divideQuery(@RequestBody Map<String, Object> body,
+                                         @RequestHeader(value=InternalFundsSigner.TIMESTAMP_HEADER,required=false) String timestamp,
+                                         @RequestHeader(value=InternalFundsSigner.SIGNATURE_HEADER,required=false) String signature) {
+        String action="/internal/yeepay/divide/query";authorize(action,body,timestamp,signature);
         YeepayDivideService.DivideQueryResult result = divideService.query(
-                str(body, "orderId"), str(body, "divideRequestId"));
+                required(body,"orderId"), resolveMerchantNo(body), required(body,"divideRequestId"));
         if (result == null) {
-            return Map.of("status", "", "message", "", "supported", false);
+            return InternalFundsSigner.signedResponse(callbackSecret,action,signature,Map.of("status", "", "message", "", "supported", false));
         }
-        return Map.of("status", nvl(result.status()), "message", nvl(result.message()), "supported", true);
+        return InternalFundsSigner.signedResponse(callbackSecret,action,signature,Map.of("status", nvl(result.status()), "message", nvl(result.message()), "supported", true,
+                "uniqueDivideNo", nvl(result.uniqueDivideNo()), "details", details(result.details())));
     }
 
     /** 自助结算（提现出款）。 */
     @PostMapping("/settle")
     public Map<String, Object> settle(@RequestBody Map<String, Object> body) {
         YeepaySettleService.SettleResult result = settleService.selfSettle(
-                str(body, "merchantNo"), str(body, "settleRequestNo"));
+                str(body, "merchantNo"), str(body, "settleRequestNo"),
+                body.get("amountFen") == null ? null : new java.math.BigDecimal(body.get("amountFen").toString()).longValueExact());
         return Map.of(
                 "accepted", result.accepted(),
                 "yeepayFlowNo", nvl(result.yeepayFlowNo()),
@@ -194,7 +213,12 @@ public class YeepayInternalController {
         if (result == null) {
             return Map.of("status", "", "message", "", "supported", false);
         }
-        return Map.of("status", nvl(result.status()), "message", nvl(result.message()), "supported", true);
+        Map<String, Object> response = new java.util.HashMap<>();
+        response.put("status", nvl(result.status()));
+        response.put("message", nvl(result.message()));
+        response.put("supported", true);
+        if (result.amountFen() != null) response.put("amountFen", result.amountFen());
+        return response;
     }
 
     /** 查询待结算金额（对账用）。 */
@@ -230,16 +254,30 @@ public class YeepayInternalController {
      * 平台商编号是本服务的配置项，由本服务兜底比让调用方猜更可靠。
      */
     private String resolveMerchantNo(Map<String, Object> body) {
-        String fromBody = str(body, "merchantNo");
-        if (fromBody != null && !fromBody.isBlank()) {
-            return fromBody;
-        }
-        String platform = properties.getMerchantNo();
-        if (platform == null || platform.isBlank()) {
-            throw new IllegalStateException(
-                    "易宝服务商商编未配置（app.pay.yeepay.merchant-no），无法发起分账");
-        }
-        return platform;
+        return required(body,"merchantNo");
+    }
+
+    private void authorize(String path,Map<String,Object> body,String timestamp,String signature) {
+        if (!InternalFundsSigner.verify(callbackSecret,path,body,timestamp,signature)) throw new ResponseStatusException(HttpStatus.FORBIDDEN,"资金内部请求未核证");
+    }
+
+    private String required(Map<String,Object> body,String key) {
+        if (!(body.get(key) instanceof String value) || value.isBlank()) throw new ResponseStatusException(HttpStatus.BAD_REQUEST,key+" 未核证");
+        return value;
+    }
+
+    @SuppressWarnings("unchecked")
+    private List<YeepayDivideService.DivideReceiver> receivers(Map<String,Object> body) {
+        try {
+            if (!(body.get("receivers") instanceof List<?> raw) || raw.isEmpty()) throw new IllegalArgumentException();
+            return raw.stream().map(value->{
+                Map<String,Object> item=(Map<String,Object>)value;
+                String receiver=required(item,"ledgerNo");
+                long amount=new java.math.BigDecimal(item.get("amountFen").toString()).longValueExact();
+                if (amount<=0L) throw new IllegalArgumentException();
+                return new YeepayDivideService.DivideReceiver(receiver,amount,str(item,"description"));
+            }).toList();
+        } catch (RuntimeException e) { throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"分账明细金额或收款商编无效"); }
     }
 
     private String nvl(String value) {

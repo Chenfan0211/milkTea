@@ -35,6 +35,9 @@ public interface MallAfterSaleMapper extends BaseMapper<MallAfterSale> {
             + "and item.order_item_id = #{orderItemId}")
     int selectSumRefundedQuantity(@Param("orderId") Long orderId,
                                   @Param("orderItemId") Long orderItemId);
+
+    @Select("select coalesce(sum(item.quantity),0) from mall_after_sale a, json_table(a.items,'$[*]' columns(order_item_id bigint path '$.orderItemId',quantity int path '$.quantity')) item where a.order_id=#{orderId} and a.deleted=0 and a.status='SUCCESS' and item.order_item_id=#{orderItemId}")
+    int selectSuccessRefundedQuantity(@Param("orderId") Long orderId,@Param("orderItemId") Long orderItemId);
 }
 
 

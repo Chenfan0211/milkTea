@@ -21,6 +21,9 @@ public interface SettlementRecordMapper extends BaseMapper<SettlementRecord> {
             + "order by subject_id, id for update")
     List<SettlementRecord> selectByOrderIdForUpdate(@Param("orderId") Long orderId);
 
+    @Select("select * from settlement_record where id=#{id} and deleted=0 for update")
+    SettlementRecord selectByIdForUpdate(@Param("id") Long id);
+
     /**
      * 累计部分冲正：同时扣减 amount、累加 refunded_amount，并保持原结算状态。
      *
@@ -36,6 +39,19 @@ public interface SettlementRecordMapper extends BaseMapper<SettlementRecord> {
                               @Param("expectedStatus") String expectedStatus,
                               @Param("deduct") Long deduct,
                               @Param("expectedRefunded") Long expectedRefunded);
+
+    @Update("update settlement_record set amount = amount - #{deduct}, "
+            + "refunded_amount = coalesce(refunded_amount,0) + #{deduct}, update_time=now() "
+            + "where id=#{id} and status=#{expectedStatus} and deleted=0 and #{deduct}<0 "
+            + "and coalesce(refunded_amount,0)=#{expectedRefunded}")
+    int creditPromotionPlatformIfCurrent(@Param("id") Long id, @Param("expectedStatus") String expectedStatus,
+                                         @Param("deduct") Long deduct, @Param("expectedRefunded") Long expectedRefunded);
+
+    /** 推广订单精确部分退款允许平台剩余份额在正负之间变化，原退款总额由调用方独立核证。 */
+    @Update("update settlement_record set amount=amount-#{deduct},refunded_amount=coalesce(refunded_amount,0)+#{deduct},update_time=now() "
+            + "where id=#{id} and status=#{expectedStatus} and deleted=0 and #{deduct}<>0 and coalesce(refunded_amount,0)=#{expectedRefunded}")
+    int adjustPromotionPlatformIfCurrent(@Param("id") Long id,@Param("expectedStatus") String expectedStatus,
+                                          @Param("deduct") Long deduct,@Param("expectedRefunded") Long expectedRefunded);
 
     /** 仅当状态仍为 expectedStatus 时流转，防止并发重复冲正。 */
     @Update("update settlement_record set status = #{targetStatus}, update_time = now() "

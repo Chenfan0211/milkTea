@@ -133,6 +133,7 @@ export type MallLeaderAttributionType = 'SELF' | 'OTHER' | 'PLATFORM';
 
 export interface MallOrderSplit {
   snapshotNo?: string | null;
+  fundingPaidAmount?: number | null;
   costTotal?: number | null;
   platformShare?: number | null;
   leaderShare?: number | null;
@@ -145,6 +146,17 @@ export interface MallOrderSplit {
   netPlatform?: number | null;
   netSupplier?: number | null;
   netLeader?: number | null;
+  promotionRuleVersion?: number | string | null;
+  promotionOwnerUserId?: number | null;
+  promotionOwnerSubjectId?: number | null;
+  promotionFirstOrder?: boolean | null;
+  promotionCommission?: number | null;
+  promotionRegionReward?: number | null;
+  refundPromotionCommission?: number | null;
+  refundPromotionRegionReward?: number | null;
+  refundPromotionTotal?: number | null;
+  netPromotionCommission?: number | null;
+  netPromotionRegionReward?: number | null;
 }
 
 export interface MallOrderShipping {
@@ -182,6 +194,13 @@ export interface MallOrder {
   leaderSubjectId?: number | null;
   leaderAttributionType?: MallLeaderAttributionType | null;
   leaderName?: string | null;
+  promotionRuleVersion?: number | string | null;
+  promotionOwnerUserId?: number | null;
+  promotionOwnerSubjectId?: number | null;
+  promotionFirstOrder?: boolean | null;
+  promotionCommission?: number | null;
+  promotionRegionReward?: number | null;
+  refundPromotionTotal?: number | null;
   user?: string;
   store?: string;
   summary?: string;

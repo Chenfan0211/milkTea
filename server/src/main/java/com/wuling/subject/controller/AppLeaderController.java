@@ -14,6 +14,8 @@ import java.util.Map;
 public class AppLeaderController {
 
     private final LeaderAttributionService attribution;
+    @org.springframework.beans.factory.annotation.Value("${app.mall.promotion.enabled:true}")
+    private boolean promotionEnabled;
 
     public AppLeaderController(LeaderAttributionService attribution) {
         this.attribution = attribution;
@@ -26,6 +28,7 @@ public class AppLeaderController {
 
     @PostMapping("/bind-share")
     public Result<Map<String, Object>> bindShare(@RequestBody(required = false) Map<String, Object> body) {
+        if (promotionEnabled) throw new BusinessException(ResultCode.BAD_REQUEST,"旧商城团长绑定入口已停用，请使用新的推广邀请码");
         Long userId = CurrentUser.require();
         if (body != null && body.containsKey("leaderUserId")) {
             return Result.ok(attribution.bindShare(userId, positiveId(body.get("leaderUserId"))));

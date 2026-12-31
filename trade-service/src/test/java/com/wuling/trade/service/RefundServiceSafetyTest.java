@@ -64,12 +64,14 @@ class RefundServiceSafetyTest {
     private LocalTransactionManager transactionManager;
     private Order order;
     private Payment payment;
+    private final AtomicReference<Refund> insertedRefund=new AtomicReference<>();
 
     @BeforeEach
     void setUp() {
         TableInfoHelper.initTableInfo(new MapperBuilderAssistant(new MybatisConfiguration(), ""), Refund.class);
         TableInfoHelper.initTableInfo(new MapperBuilderAssistant(new MybatisConfiguration(), ""), MallAfterSale.class);
         when(wxpay.channel()).thenReturn("WXPAY");
+        when(wxpay.fundMerchantNo()).thenReturn("WX-MCH");
         when(mockpay.channel()).thenReturn("MOCK");
         service = new RefundService(orders, items, refunds, payments, settlement, orderService,
                 new PaymentGatewayResolver(List.of(wxpay, mockpay), "mock"), outbox, balance, stock, afterSales);
@@ -79,6 +81,9 @@ class RefundServiceSafetyTest {
         factory.addAdvice(new TransactionInterceptor(transactionManager,
                 new AnnotationTransactionAttributeSource()));
         proxy = (RefundService) factory.getProxy();
+        var beans=new org.springframework.beans.factory.support.DefaultListableBeanFactory();
+        beans.registerSingleton("refundService",proxy);
+        ReflectionTestUtils.setField(service,"self",beans.getBeanProvider(RefundService.class));
         order = new Order();
         order.setId(1L);
         order.setOrderNo("MO-1");
@@ -92,6 +97,7 @@ class RefundServiceSafetyTest {
         payment.setBizType(Payment.BIZ_ORDER);
         payment.setStandardStatus("PAID");
         payment.setChannel("WXPAY");
+        payment.setFundMerchantNo("WX-MCH");
         payment.setAmount(20_000L);
         when(payments.selectOne(any())).thenReturn(payment);
         when(orders.selectById(1L)).thenReturn(order);
@@ -107,8 +113,11 @@ class RefundServiceSafetyTest {
         status.setHasSettlement(true);
         when(settlement.query(1L)).thenReturn(status);
         when(refunds.update(isNull(), any())).thenReturn(1);
-        doAnswer(invocation -> { ((Refund) invocation.getArgument(0)).setId(11L); return 1; })
+        when(refunds.archiveVerifiedAttempt(anyLong(),anyString(),anyString(),any())).thenReturn(1);
+        doAnswer(invocation -> { Refund inserted=invocation.getArgument(0);inserted.setId(11L);insertedRefund.set(inserted); return 1; })
                 .when(refunds).insert(any(Refund.class));
+        when(refunds.selectOne(any())).thenAnswer(invocation->insertedRefund.get());
+        when(refunds.selectById(11L)).thenAnswer(invocation->insertedRefund.get());
     }
 
     @Test
@@ -120,40 +129,48 @@ class RefundServiceSafetyTest {
 
         Refund refund = proxy.refundAfterSale(order, afterSale, "退一件");
 
+        assertEquals("READY",refund.getDispatchState());
+        verify(wxpay,never()).refund(anyString(),anyString(),anyLong(),anyLong(),any());
+        proxy.processPendingRefund("MO-1",refund.getRefundNo());
         verify(wxpay).refund(eq("MO-1"), anyString(), eq(2_000L), eq(20_000L), eq("退一件"));
         verify(mockpay, never()).refund(anyString(), anyString(), anyLong(), anyLong(), any());
         assertEquals(20_000L, refund.getOriginalAmount());
     }
 
     @Test
-    void wholeRefundKeepsOrderLockAndGatewayCallInOneTransaction() {
+    void wholeRefundPersistsIntentWithOrderLockBeforeDispatch() {
         when(orderService.lockForUpdate("MO-1")).thenAnswer(invocation -> {
             assertTrue(TransactionSynchronizationManager.isActualTransactionActive(), "订单锁必须属于退款入口事务");
             return order;
         });
         proxy.refund("MO-1", "取消");
+        verify(wxpay,never()).refund(anyString(),anyString(),anyLong(),anyLong(),any());
+        Refund intent=insertedRefund.get();
+        assertEquals("READY",intent.getDispatchState());
+        proxy.processPendingRefund("MO-1",intent.getRefundNo());
+        verify(wxpay).refund(eq("MO-1"),eq(intent.getRefundNo()),eq(20_000L),eq(20_000L),eq("取消"));
     }
 
     @Test
     void reconciliationUsesRecordedChannelAndTransactionForStateAndSideEffects() {
         Refund refund = refund();
         when(refunds.selectOne(any())).thenReturn(refund);
-        when(wxpay.queryRefund("MO-1", "RF-1")).thenReturn("SUCCESS");
+        when(wxpay.queryRefundVerifiedAmounts("MO-1", "RF-1",2_000L,20_000L)).thenReturn("SUCCESS");
         doAnswer(invocation -> {
             assertTrue(TransactionSynchronizationManager.isActualTransactionActive(), "主动查单推进必须处于事务");
             return null;
         }).when(orderService).markRefunded(order);
 
         assertTrue(proxy.syncRefundStatus("MO-1", "RF-1"));
-        verify(wxpay).queryRefund("MO-1", "RF-1");
-        verify(mockpay, never()).queryRefund(anyString(), anyString());
+        verify(wxpay).queryRefundVerifiedAmounts("MO-1", "RF-1",2_000L,20_000L);
+        verify(mockpay, never()).queryRefundVerifiedAmounts(anyString(), anyString(),anyLong(),anyLong());
     }
 
     @Test
     void manualReconciliationAlsoKeepsStateChangesInTransaction() {
         when(refunds.selectOne(any())).thenReturn(refund());
         when(refunds.selectById(11L)).thenReturn(refund());
-        when(wxpay.queryRefund("MO-1", "RF-1")).thenReturn("SUCCESS");
+        when(wxpay.queryRefundVerifiedAmounts("MO-1", "RF-1",2_000L,20_000L)).thenReturn("SUCCESS");
         doAnswer(invocation -> {
             assertTrue(TransactionSynchronizationManager.isActualTransactionActive());
             return null;
@@ -180,7 +197,7 @@ class RefundServiceSafetyTest {
             }
             return refund();
         });
-        when(wxpay.queryRefund("MO-1", "RF-1")).thenReturn("SUCCESS");
+        when(wxpay.queryRefundVerifiedAmounts("MO-1", "RF-1",2_000L,20_000L)).thenReturn("SUCCESS");
 
         assertTrue(reconcile ? proxy.syncRefundStatus("MO-1", "RF-1")
                 : proxy.onRefundResult("RF-1", true, null));
@@ -189,7 +206,7 @@ class RefundServiceSafetyTest {
     }
 
     @Test
-    void quickRecheckStartsAfterCommitAndEntersTransactionThroughProxy() throws Exception {
+    void quickDispatchStartsAfterCommitAndEntersTransactionThroughProxy() throws Exception {
         CountDownLatch query = new CountDownLatch(1);
         AtomicBoolean commitChecked = new AtomicBoolean();
         transactionManager.beforeCommit = () -> {
@@ -201,14 +218,12 @@ class RefundServiceSafetyTest {
                 }
             }
         };
-        when(wxpay.queryRefund(anyString(), anyString())).thenAnswer(invocation -> {
-            assertTrue(TransactionSynchronizationManager.isActualTransactionActive(), "异步重查也必须通过事务代理");
+        when(wxpay.refund(anyString(), anyString(), anyLong(), anyLong(), any())).thenAnswer(invocation -> {
+            assertTrue(TransactionSynchronizationManager.isActualTransactionActive(), "异步发送也必须通过事务代理");
+            assertEquals("UNKNOWN",insertedRefund.get().getDispatchState());
             query.countDown();
-            return "PROCESSING";
+            return new PaymentGateway.RefundApplyResult(true, "WX-RF-1", null);
         });
-        when(wxpay.refund(anyString(), anyString(), anyLong(), anyLong(), any()))
-                .thenReturn(new PaymentGateway.RefundApplyResult(true, "WX-RF-1", null));
-        when(refunds.selectOne(any())).thenReturn(refund());
         try (AnnotationConfigApplicationContext context = new AnnotationConfigApplicationContext()) {
             context.getBeanFactory().registerSingleton("refundService", proxy);
             context.refresh();
@@ -219,7 +234,7 @@ class RefundServiceSafetyTest {
             proxy.refund("MO-1", "取消");
 
             assertTrue(commitChecked.get(), "退款必须完成外部入口事务");
-            assertTrue(query.await(2, TimeUnit.SECONDS), "提交后应执行即时重查");
+            assertTrue(query.await(2, TimeUnit.SECONDS), "提交后应执行首次渠道发送");
         }
     }
 
@@ -285,12 +300,13 @@ class RefundServiceSafetyTest {
     }
 
     @Test
-    void concurrentRetriesClaimFailedRefundBeforeCallingGateway() throws Exception {
+    void concurrentRetriesOnlyOneCreatesReadyIntentWithoutCallingGateway() throws Exception {
         AtomicReference<String> persistedStatus = new AtomicReference<>("FAILED");
         CountDownLatch bothRead = new CountDownLatch(2);
         when(refunds.selectById(11L)).thenAnswer(invocation -> {
             Refund snapshot = refund();
             snapshot.setStatus("FAILED");
+            snapshot.setDispatchState("VERIFIED_FAILED");
             bothRead.countDown();
             assertTrue(bothRead.await(2, TimeUnit.SECONDS));
             return snapshot;
@@ -298,6 +314,7 @@ class RefundServiceSafetyTest {
         when(refunds.selectOne(any())).thenAnswer(invocation -> {
             Refund current = refund();
             current.setStatus("FAILED");
+            current.setDispatchState("VERIFIED_FAILED");
             return current;
         });
         when(refunds.update(isNull(), any())).thenAnswer(invocation -> {
@@ -322,7 +339,9 @@ class RefundServiceSafetyTest {
         } finally {
             executor.shutdownNow();
         }
-        verify(wxpay, times(1)).refund(eq("MO-1"), anyString(), eq(2_000L), eq(20_000L), any());
+        assertEquals("REFUNDING",persistedStatus.get());
+        verify(refunds,atLeastOnce()).archiveVerifiedAttempt(11L,"RF-1","WXPAY","WX-MCH");
+        verify(wxpay, never()).refund(anyString(),anyString(),anyLong(),anyLong(),any());
     }
 
     @Test
@@ -368,7 +387,7 @@ class RefundServiceSafetyTest {
 
     @Test
     void retryAllowsOnlyRemainingQuantityAndAmountAfterLockingOrder() {
-        failedAfterSale(100L, 1);
+        Refund failed=failedAfterSale(100L, 1);
         when(afterSales.selectList(any())).thenReturn(List.of(occupiedAfterSale(1)));
         when(refunds.selectList(any())).thenReturn(List.of(completedReplacement(100L)));
         when(orderService.lockForUpdate("MO-1")).thenAnswer(invocation -> {
@@ -386,6 +405,11 @@ class RefundServiceSafetyTest {
         sequence.verify(refunds).selectList(any());
         sequence.verify(afterSales).selectOne(any());
         sequence.verify(afterSales).selectList(any());
+        sequence.verify(refunds).archiveVerifiedAttempt(11L,"RF-1","WXPAY","WX-MCH");
+        assertEquals("READY",failed.getDispatchState());
+        assertNotEquals("RF-1",failed.getRefundNo());
+        verify(wxpay,never()).refund(anyString(),anyString(),anyLong(),anyLong(),any());
+        proxy.processPendingRefund("MO-1",failed.getRefundNo());
         verify(wxpay).refund(eq("MO-1"), anyString(), eq(100L), eq(200L), any());
     }
 
@@ -424,6 +448,7 @@ class RefundServiceSafetyTest {
                 .thenReturn(new PaymentGateway.RefundApplyResult(false, null, "timeout", true));
 
         Refund unknown = proxy.refundAfterSale(order, afterSale, "退货");
+        proxy.processPendingRefund("MO-1",unknown.getRefundNo());
 
         assertEquals("REFUNDING", unknown.getStatus());
         String originalRefundNo = unknown.getRefundNo();
@@ -431,10 +456,33 @@ class RefundServiceSafetyTest {
         when(refunds.selectOne(any())).thenReturn(unknown);
         assertThrows(BusinessException.class, () -> proxy.retry(11L));
         assertEquals(originalRefundNo, unknown.getRefundNo());
-        assertTrue(proxy.onRefundResult(originalRefundNo, true, null));
+        when(wxpay.queryRefundVerifiedAmounts("MO-1",originalRefundNo,2_000L,20_000L)).thenReturn("SUCCESS");
+        assertTrue(proxy.processPendingRefund("MO-1",originalRefundNo));
         assertEquals("SUCCESS", unknown.getStatus());
         verify(wxpay, times(1)).refund(eq("MO-1"), eq(originalRefundNo), eq(2_000L), eq(20_000L), any());
         verify(orderService, never()).markAfterSaleRefundFailed(any());
+    }
+
+    @Test
+    void archivedOldNumberSuccessIsQuarantinedAndNeverPostsAgainstReplacement() {
+        when(refunds.selectOne(any())).thenReturn(null);
+        when(refunds.archivedAttempt("RF-OLD")).thenReturn(Map.of("order_no","MO-1","channel","WXPAY",
+                "payer_merchant_no","WX-MCH","amount",2_000L,"original_amount",20_000L));
+        when(wxpay.queryRefundVerifiedAmounts("MO-1","RF-OLD",2_000L,20_000L)).thenReturn("SUCCESS");
+        proxy.reconcileRefundNotification("MO-1","RF-OLD","WXPAY");
+        verify(refunds).markArchivedConflict("RF-OLD");
+        verifyNoInteractions(stock,outbox);
+        verify(orderService,never()).markRefunded(any());
+        when(refunds.countArchivedConflicts("MO-1")).thenReturn(1L);
+        assertThrows(BusinessException.class,()->proxy.refund("MO-1","旧号冲突后再次退款"));
+        verify(refunds,never()).insert(any(Refund.class));
+    }
+
+    @Test
+    void ambiguousOriginalPaymentCannotTriggerProviderRefund() {
+        when(payments.selectOne(any())).thenThrow(new org.apache.ibatis.exceptions.TooManyResultsException("multiple paid records"));
+        assertThrows(BusinessException.class,()->proxy.refund("MO-1","多笔原交易待核对"));
+        verify(wxpay,never()).refund(anyString(),anyString(),anyLong(),anyLong(),any());
     }
 
     private Refund failedAfterSale(long amount, int quantity) {
@@ -444,6 +492,7 @@ class RefundServiceSafetyTest {
         payment.setAmount(200L);
         Refund failed = refund();
         failed.setStatus("FAILED");
+        failed.setDispatchState("VERIFIED_FAILED");
         failed.setAfterSaleId(21L);
         failed.setAmount(amount);
         failed.setOriginalAmount(200L);
@@ -495,8 +544,10 @@ class RefundServiceSafetyTest {
         when(afterSales.selectById(22L)).thenReturn(second);
         when(stock.restoreForAfterSale(eq(order), any())).thenReturn(Map.of());
 
-        proxy.refundAfterSale(order, first, "退第一件");
-        proxy.refundAfterSale(order, second, "退第二件");
+        Refund firstRefund=proxy.refundAfterSale(order, first, "退第一件");
+        proxy.processPendingRefund("MO-1",firstRefund.getRefundNo());
+        Refund secondRefund=proxy.refundAfterSale(order, second, "退第二件");
+        proxy.processPendingRefund("MO-1",secondRefund.getRefundNo());
 
         verify(balance).refund(eq(8L), eq(2_000L), eq("REFUND:MO-1:AS:21"), any());
         verify(balance).refund(eq(8L), eq(2_000L), eq("REFUND:MO-1:AS:22"), any());

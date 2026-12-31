@@ -205,6 +205,32 @@ class MallOrderServiceTest {
     }
 
     @Test
+    void newPromotionUsesBasePriceAndOnlyDiscountsRepeatPurchase() {
+        when(leaderPort.resolvePromotion(88L)).thenReturn(new com.wuling.common.mq.event.MallPromotionSnapshot(
+                91L,71L,2000,300,50,500,1,"PARTNER_COUNTY","AMBASSADOR","AMBASSADOR",8000));
+        when(catalogPort.findSkus(List.of(101L))).thenReturn(List.of(new MallCatalogPort.SkuView(
+                101L,11L,"MP001","茶杯","500ml","/images/cup.jpg",10000,12900,4000,500,100,7L,8,true)));
+        MallCheckoutQuoteRequest request = new MallCheckoutQuoteRequest();
+        MallCheckoutQuoteRequest.Item line = new MallCheckoutQuoteRequest.Item();
+        line.setSkuId(101L);line.setQuantity(1);request.setItems(List.of(line));
+        assertThat(service.quote(88L,request).getPayableAmount()).isEqualTo(10000L);
+        when(orderMapper.readPromotionFirstOrder(88L)).thenReturn(22L);
+        assertThat(service.quote(88L,request).getPayableAmount()).isEqualTo(8000L);
+    }
+
+    @Test
+    void newPromotionLocksLowMarginAtQuote() {
+        when(leaderPort.resolvePromotion(88L)).thenReturn(new com.wuling.common.mq.event.MallPromotionSnapshot(
+                91L,71L,2000,300,50,500,1,"PARTNER_COUNTY","AMBASSADOR","AMBASSADOR",10000));
+        when(catalogPort.findSkus(List.of(101L))).thenReturn(List.of(new MallCatalogPort.SkuView(
+                101L,11L,"MP001","茶杯","500ml","/images/cup.jpg",10000,12900,9600,500,100,7L,8,true)));
+        MallCheckoutQuoteRequest request = new MallCheckoutQuoteRequest();
+        MallCheckoutQuoteRequest.Item line = new MallCheckoutQuoteRequest.Item();
+        line.setSkuId(101L);line.setQuantity(1);request.setItems(List.of(line));
+        assertThat(service.quote(88L,request).getOrderable()).isFalse();
+    }
+
+    @Test
     void quoteUsesServerSideLeaderPricingAndPayableTotal() {
         MallCatalogPort.SkuView sku = new MallCatalogPort.SkuView(
                 101L, 11L, "MP001", "青瓷茶杯", "500ml", "/images/cup.jpg",
@@ -293,6 +319,63 @@ class MallOrderServiceTest {
         assertThat(settlementCaptor.getValue().getLines()).singleElement()
                 .satisfies(line -> assertThat(line.getDistributionCommission()).isEqualTo(100L));
         verify(leaderPort, never()).resolve(anyLong());
+    }
+
+    @Test
+    void historicalMallReceiptExcludesSuccessfulRefundsBeforeSettlementWithoutChangingPromotionType() {
+        Order order=new Order();order.setId(200L);order.setOrderNo("MO-LEGACY");order.setUserId(88L);
+        order.setOrderType("MALL");order.setStatus(OrderService.STATUS_SHIPPED);order.setPaidAmount(20000L);
+        when(orderMapper.selectOne(any())).thenReturn(order);
+        when(orderMapper.successfulRefundTotal(200L)).thenReturn(10000L);
+        when(orderMapper.latestSuccessfulRefundId(200L)).thenReturn(5L);
+        OrderItem item=new OrderItem();item.setId(1L);item.setQuantity(2);item.setUnitPrice(10000L);item.setSubTotal(20000L);
+        item.setCostPrice(4500L);item.setSupplierSubjectId(7L);
+        when(orderItemMapper.selectList(any())).thenReturn(List.of(item));
+        var afterSale=mock(com.wuling.trade.mapper.MallAfterSaleMapper.class);
+        when(afterSale.selectSuccessRefundedQuantity(200L,1L)).thenReturn(1);
+        service.setPromotionAfterSales(afterSale);
+
+        service.confirmReceipt(88L,"MO-LEGACY");
+        verify(orderMapper).captureSettlementIncludedRefunds(200L);
+        assertThat(order.getFundingSettlementPaid()).isEqualTo(10000L);
+        assertThat(order.getFundingSettlementRefundMaxId()).isEqualTo(5L);
+        assertThat(order.getPromotionSettlementPaid()).isNull();
+        var capture=ArgumentCaptor.forClass(OrderVerifiedEvent.class);
+        verify(outboxService).enqueue(eq("MALL_ORDER"),eq("MO-LEGACY"),eq("MALL_ORDER_COMPLETED_SPLIT"),anyString(),eq("MO-LEGACY"),capture.capture());
+        assertThat(capture.getValue().getPaidAmount()).isEqualTo(10000L);
+        assertThat(capture.getValue().getPromotionSnapshot()).isNull();
+        assertThat(capture.getValue().getLines()).singleElement().satisfies(line->assertThat(line.getQuantity()).isEqualTo(1));
+    }
+
+    @Test
+    void promotionReceiptFreezesFirstOrderAndSettlesOnlyItemsNotAlreadyRefunded() throws Exception {
+        var promotion=new com.wuling.common.mq.event.MallPromotionSnapshot(91L,71L,2000,300,50,500,1,"PARTNER_COUNTY","AMBASSADOR","AMBASSADOR",10000);
+        Order order=new Order(); order.setId(200L);order.setOrderNo("MO-PROMOTION");order.setUserId(88L);
+        order.setOrderType("MALL");order.setStatus(OrderService.STATUS_SHIPPED);order.setPaidAmount(20000L);
+        order.setPromotionSnapshot(new com.fasterxml.jackson.databind.ObjectMapper().writeValueAsString(promotion));
+        when(orderMapper.selectOne(any())).thenReturn(order);
+        when(orderMapper.findPromotionFirstOrder(88L)).thenReturn(200L);
+        when(orderMapper.successfulRefundTotal(200L)).thenReturn(10000L);
+        when(orderMapper.latestSuccessfulRefundId(200L)).thenReturn(10L);
+        OrderItem item=new OrderItem();item.setId(1L);item.setQuantity(2);item.setUnitPrice(10000L);item.setSubTotal(20000L);
+        item.setCostPrice(4500L);item.setSupplierSubjectId(7L);
+        when(orderItemMapper.selectList(any())).thenReturn(List.of(item));
+        var afterSale=mock(com.wuling.trade.mapper.MallAfterSaleMapper.class);
+        when(afterSale.selectSuccessRefundedQuantity(200L,1L)).thenReturn(1);
+        service.setPromotionAfterSales(afterSale);
+
+        service.confirmReceipt(88L,"MO-PROMOTION");
+        assertThat(order.getPromotionFirstOrder()).isTrue();
+        assertThat(order.getPromotionSettlementPaid()).isEqualTo(10000L);
+        assertThat(order.getPromotionSettlementRefundMaxId()).isEqualTo(10L);
+        assertThat(order.getPromotionCommission()).isEqualTo(2000L);
+        assertThat(order.getPromotionRegionReward()).isEqualTo(50L);
+        var capture=ArgumentCaptor.forClass(OrderVerifiedEvent.class);
+        verify(outboxService).enqueue(eq("MALL_ORDER"),eq("MO-PROMOTION"),eq("MALL_ORDER_COMPLETED_SPLIT"),anyString(),eq("MO-PROMOTION"),capture.capture());
+        assertThat(capture.getValue().getPaidAmount()).isEqualTo(10000L);
+        assertThat(capture.getValue().getPromotionSnapshot()).isEqualTo(promotion);
+        assertThat(capture.getValue().getLines()).singleElement().satisfies(x->assertThat(x.getQuantity()).isEqualTo(1));
+        verify(leaderPort,never()).resolvePromotion(anyLong());
     }
 }
 

@@ -17,9 +17,7 @@ import jakarta.annotation.PostConstruct;
  * <p><b>开关语义</b>：{@code app.pay.yeepay.channel=yeepay} 才装配易宝 Bean。
  * 留空时服务正常运行、一个易宝 Bean 都不创建、不发起任何请求。
  *
- * <p><b>密钥注入</b>：全部由部署环境变量注入，仓库内不保存任何真实值。
- * 缺失时只在 {@code channel=yeepay} 的情况下启动失败（fail-fast），
- * 避免「以为在对接，实际空跑」。
+ * <p><b>资金身份</b>：由已认证的平台档案配置加载，仓库内不保存真实值。
  */
 @Component
 @ConfigurationProperties(prefix = "app.pay.yeepay")
@@ -40,7 +38,7 @@ public class YeepayProperties {
     private String platformMerchantNo;
 
     /** 商户私钥（RSA2048，Base64 或 PEM 均可，由 SDK 决定） */
-    private String privateKey;
+    private volatile String privateKey;
 
     /** 易宝平台公钥（验证回调签名） */
     private String yopPublicKey;
@@ -53,6 +51,9 @@ public class YeepayProperties {
 
     /** 是否沙箱环境 */
     private boolean sandbox = false;
+
+    /** 已签约班次结算产品并确认支持按金额结算后才开启。 */
+    private boolean amountSettlementEnabled;
 
     /** HTTP 超时（毫秒） */
     private int httpTimeoutMs = 8000;
@@ -110,6 +111,18 @@ public class YeepayProperties {
         if (!isChannelEnabled()) {
             log.info("易宝通道未启用（app.pay.yeepay.channel={}）", channel);
             return;
+        }
+        if (sandbox) {
+            java.net.URI callback = null;
+            try {
+                if (notifyBaseUrl != null) callback = java.net.URI.create(notifyBaseUrl.trim());
+            } catch (IllegalArgumentException ignored) {
+                // 无效地址按统一配置错误处理，不回显地址内容。
+            }
+            if (callback == null || !"https".equalsIgnoreCase(callback.getScheme()) || callback.getHost() == null
+                    || "api.wulingshiguang.top".equalsIgnoreCase(callback.getHost())) {
+                throw new IllegalStateException("易宝沙箱必须配置独立 HTTPS 的 YEEPAY_NOTIFY_BASE_URL，禁止使用默认正式回调域名");
+            }
         }
         log.info("易宝通道已启用，等待从数据库加载配置（见 YeepayConfigLoader）");
     }
@@ -189,6 +202,19 @@ public class YeepayProperties {
 
     public boolean isSandbox() {
         return sandbox;
+    }
+
+    String serverRoot() {
+        return sandbox ? "https://sandbox.yeepay.com/yop-center"
+                : "https://openapi.yeepay.com/yop-center";
+    }
+
+    public boolean isAmountSettlementEnabled() {
+        return amountSettlementEnabled;
+    }
+
+    public void setAmountSettlementEnabled(boolean amountSettlementEnabled) {
+        this.amountSettlementEnabled = amountSettlementEnabled;
     }
 
     public void setSandbox(boolean sandbox) {

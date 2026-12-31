@@ -17,3 +17,8 @@ test('保留资源方别名及未知角色的展示', () => {
   assert.equal(financeRoleLabel('CUSTOM'), 'CUSTOM');
   assert.equal(financeRoleLabel(null), '—');
 });
+
+test('个人推广收益主体在财务流水与筛选中有独立角色标签', () => {
+  assert.equal(financeRoleLabel('PROMOTER'), '个人推广收益');
+  assert.ok(financeRoleOptions.some(role => role.value === 'promoter'));
+});

@@ -24,7 +24,7 @@
       </view>
 
       <!-- 易宝提现前置未就绪：给出明确的补办入口 -->
-      <view wx:if="{{!payoutReady}}" class="withdraw-gate">
+      <view wx:if="{{fundChannel === 'YEEPAY' && !payoutReady}}" class="withdraw-gate">
         <image class="withdraw-gate__icon" src="/assets/icons/lucide/circle-alert.svg" mode="aspectFit" />
         <view class="withdraw-gate__body">
           <text class="withdraw-gate__title">{{payoutHint}}</text>
@@ -39,9 +39,13 @@
       </view>
 
       <view class="withdraw-form">
+        <view wx:for="{{channels}}" wx:key="fundChannel" class="withdraw-form__head" data-channel="{{item.fundChannel}}" bindtap="selectChannel" aria-role="button" aria-label="选择{{item.label}}提现渠道">
+          <text class="withdraw-form__title">{{fundChannel === item.fundChannel ? '已选 ' : ''}}{{item.label}}</text>
+          <text class="withdraw-form__hint">{{item.enabled ? item.amountText : '暂不支持提现'}} · 冻结 {{item.frozenText}}</text>
+        </view>
         <view class="withdraw-form__head">
           <text class="withdraw-form__title">提现金额</text>
-          <text class="withdraw-form__hint">可用 {{data.balance}}</text>
+          <text class="withdraw-form__hint">可用 {{channelBalance}}</text>
         </view>
 
         <view class="withdraw-form__field">
@@ -65,11 +69,11 @@
         <view class="withdraw-form__summary">
           <view class="withdraw-form__summary-item">
             <text class="withdraw-form__summary-label">本次到账</text>
-            <text class="withdraw-form__summary-value">¥{{arrivalText}}</text>
+            <text class="withdraw-form__summary-value">{{arrivalText}}</text>
           </view>
           <view class="withdraw-form__summary-item">
             <text class="withdraw-form__summary-label">手续费</text>
-            <text class="withdraw-form__summary-value">¥{{feeText}}</text>
+            <text class="withdraw-form__summary-value">{{feeText}}</text>
           </view>
         </view>
 

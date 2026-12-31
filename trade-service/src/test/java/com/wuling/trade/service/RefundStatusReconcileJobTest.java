@@ -16,6 +16,7 @@ import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -63,12 +64,12 @@ class RefundStatusReconcileJobTest {
         LocalDateTime now = LocalDateTime.now();
         Refund r = refund(1L, now.minusMinutes(10));
         when(refundMapper.selectList(any(LambdaQueryWrapper.class))).thenReturn(List.of(r));
-        when(refundService.syncRefundStatus("O1", "RF1")).thenReturn(true);
+        when(refundService.processPendingRefund("O1", "RF1")).thenReturn(true);
 
         int advanced = job.sweep();
 
         assertEquals(1, advanced);
-        verify(refundService).syncRefundStatus("O1", "RF1");
+        verify(refundService).processPendingRefund("O1", "RF1");
     }
 
     @Test
@@ -77,7 +78,7 @@ class RefundStatusReconcileJobTest {
         LocalDateTime now = LocalDateTime.now();
         Refund r = refund(1L, now.minusMinutes(10));
         when(refundMapper.selectList(any(LambdaQueryWrapper.class))).thenReturn(List.of(r));
-        when(refundService.syncRefundStatus("O1", "RF1")).thenReturn(false);
+        when(refundService.processPendingRefund("O1", "RF1")).thenReturn(false);
 
         int advanced = job.sweep();
 
@@ -91,14 +92,14 @@ class RefundStatusReconcileJobTest {
         Refund r1 = refund(1L, now.minusMinutes(10));
         Refund r2 = refund(2L, now.minusMinutes(10));
         when(refundMapper.selectList(any(LambdaQueryWrapper.class))).thenReturn(List.of(r1, r2));
-        when(refundService.syncRefundStatus("O1", "RF1"))
+        when(refundService.processPendingRefund("O1", "RF1"))
                 .thenThrow(new RuntimeException("boom"));
-        when(refundService.syncRefundStatus("O2", "RF2")).thenReturn(true);
+        when(refundService.processPendingRefund("O2", "RF2")).thenReturn(true);
 
         int advanced = job.sweep();
 
         assertEquals(1, advanced);
-        verify(refundService).syncRefundStatus("O2", "RF2");
+        verify(refundService).processPendingRefund("O2", "RF2");
     }
 
     @Test
@@ -110,7 +111,7 @@ class RefundStatusReconcileJobTest {
         LocalDateTime now = LocalDateTime.now();
         Refund r = refund(1L, now.minusMinutes(2));
         when(refundMapper.selectList(any(LambdaQueryWrapper.class))).thenReturn(List.of(r));
-        when(refundService.syncRefundStatus("O1", "RF1")).thenReturn(true);
+        when(refundService.processPendingRefund("O1", "RF1")).thenReturn(true);
 
         int advanced = defaultJob.sweep();
 
@@ -126,6 +127,16 @@ class RefundStatusReconcileJobTest {
 
         assertEquals(0, advanced);
         verify(refundMapper, never()).selectList(any(LambdaQueryWrapper.class));
+    }
+
+    @Test
+    void archivedRefundSweepOnlyQueriesOriginalNumbers() {
+        when(refundMapper.selectArchivedDue(any())).thenReturn(List.of("RF-OLD1","RF-OLD2"));
+        doThrow(new RuntimeException("渠道暂不可用")).when(refundService).recheckArchivedAttempt("RF-OLD1");
+        job.sweepArchived();
+        verify(refundService).recheckArchivedAttempt("RF-OLD1");
+        verify(refundService).recheckArchivedAttempt("RF-OLD2");
+        verify(refundService,never()).processPendingRefund(any(),any());
     }
 
 }

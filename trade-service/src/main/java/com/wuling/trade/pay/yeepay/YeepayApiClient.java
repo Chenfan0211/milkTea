@@ -33,6 +33,7 @@ public class YeepayApiClient {
     private static final Logger log = LoggerFactory.getLogger(YeepayApiClient.class);
 
     private final YopClient yopClient;
+    private final YeepayProperties properties;
 
     /**
      * 是否跳过易宝响应验签。
@@ -42,11 +43,18 @@ public class YeepayApiClient {
      */
     private final boolean skipVerifySign;
 
-    public YeepayApiClient(YopClient yopClient,
+    public YeepayApiClient(YopClient yopClient, YeepayProperties properties,
                            @org.springframework.beans.factory.annotation.Value(
                                    "${app.pay.yeepay.skip-verify-sign:false}") boolean skipVerifySign) {
         this.yopClient = yopClient;
+        this.properties = properties;
         this.skipVerifySign = skipVerifySign;
+        if (properties.getHttpTimeoutMs() <= 0) {
+            throw new IllegalStateException("YEEPAY_HTTP_TIMEOUT_MS 必须大于 0");
+        }
+        if (skipVerifySign && !properties.isSandbox()) {
+            throw new IllegalStateException("非沙箱易宝环境禁止关闭响应验签");
+        }
         if (skipVerifySign) {
             log.warn("易宝响应验签已关闭（app.pay.yeepay.skip-verify-sign=true）。"
                     + "仅限测试联调使用，生产必须配置平台证书并关闭本开关。");
@@ -96,6 +104,18 @@ public class YeepayApiClient {
         }
     }
 
+    /** 余额分账退回接口采用 JSON 请求体，而非普通表单。 */
+    public YopResponse postJson(String path, String content) {
+        YopRequest request = new YopRequest(path, "POST", requestConfig());
+        request.setContent(content);
+        try {
+            return yopClient.request(request);
+        } catch (Exception e) {
+            log.warn("易宝 JSON 接口调用结果未知 path={} err={}", path, e.getClass().getSimpleName());
+            throw new YeepayApiException("易宝 JSON 接口调用失败", e);
+        }
+    }
+
     /**
      * 请求配置。
      *
@@ -119,8 +139,11 @@ public class YeepayApiClient {
     private YopRequestConfig requestConfig() {
         // 每次新建：SDK 可能复用配置对象，共享实例会被并发修改
         YopRequestConfig config = new YopRequestConfig();
+        config.setServerRoot(properties.serverRoot());
+        config.setConnectTimeout(properties.getHttpTimeoutMs());
+        config.setReadTimeout(properties.getHttpTimeoutMs());
+        config.setSkipVerifySign(skipVerifySign);
         if (skipVerifySign) {
-            config.setSkipVerifySign(true);
             // 必须同时关闭加密 —— 这是关键：
             // SDK 的 Sm2Enhancer（请求加密）在加载「平台 SM2 证书」时，
             // 走的是与验签相同的证书下载链路，同样会触发

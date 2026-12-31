@@ -126,4 +126,47 @@ class StoreOperatorServiceTest {
 
         verifyNoInteractions(jdbcTemplate);
     }
+
+    @Test
+    void promotionOwnerCanManagePaymentMaterialsButNotStoreVerification() {
+        when(jdbcTemplate.queryForList(contains("biz_subject"), eq(String.class), eq(201L))).thenReturn(List.of("PROMOTER"));
+        when(jdbcTemplate.queryForObject(contains("from biz_subject"),eq(Long.class),any(Object[].class))).thenReturn(1L);
+        assertTrue(service.canOperatePaymentSubject(7L, 201L));
+        assertFalse(service.canOperate(7L, 201L));
+    }
+
+    @Test
+    void otherUserCannotOperatePromotionPaymentSubjectEvenIfLegacyGrantPresent() {
+        when(jdbcTemplate.queryForList(contains("biz_subject"),eq(String.class),eq(201L))).thenReturn(List.of("PROMOTER"));
+        when(jdbcTemplate.queryForObject(contains("from biz_subject"),eq(Long.class),any(Object[].class))).thenReturn(0L);
+        assertFalse(service.canOperatePaymentSubject(8L, 201L));
+    }
+
+    @Test
+    void ordinaryRoleCanManageOwnPaymentSubject() {
+        when(jdbcTemplate.queryForList(contains("biz_subject"),eq(String.class),eq(101L))).thenReturn(List.of("SUPPLIER"));
+        when(jdbcTemplate.queryForObject(contains("from biz_subject"),eq(Long.class),any(Object[].class))).thenReturn(1L);
+        assertTrue(service.canOperatePaymentSubject(7L, 101L));
+    }
+    @Test
+    void roleOwnerAndGrantAuthorizationUsesActualSubjectTypeAndActiveUsers() {
+        var ds = new org.springframework.jdbc.datasource.DriverManagerDataSource("jdbc:h2:mem:"+java.util.UUID.randomUUID()+";MODE=MySQL;DB_CLOSE_DELAY=-1","sa","");
+        var db = new JdbcTemplate(ds);
+        db.execute("create table biz_subject(id bigint,subject_type varchar(32),status varchar(32),bound_user_id bigint,deleted int)");
+        db.execute("create table app_user(id bigint,business_role varchar(32),bound_subject_id bigint,status int,deleted int)");
+        db.execute("create table promotion_subject(subject_id bigint,user_id bigint)");
+        db.execute("create table user_role_grant(user_id bigint,subject_id bigint,role_code varchar(32),status varchar(32),deleted int)");
+        db.update("insert into app_user values(1,'store',10,1,0),(2,'store',10,1,0),(3,'store',10,0,0)");
+        db.update("insert into biz_subject values(10,'STORE','ACTIVE',1,0),(20,'LEADER','ACTIVE',null,0),(30,'PROMOTER','ACTIVE',null,0)");
+        db.update("insert into promotion_subject values(30,1)");
+        db.update("insert into user_role_grant values(2,10,'STORE','ACTIVE',0),(2,20,'LEADER','ACTIVE',0),(3,20,'LEADER','ACTIVE',0)");
+        var actual = new StoreOperatorService(db);
+        assertTrue(actual.canWithdraw(1L,10L,"STORE"));
+        assertFalse(actual.canWithdraw(2L,10L,"STORE"));
+        assertTrue(actual.canWithdraw(2L,20L,"LEADER"));
+        assertFalse(actual.canWithdraw(3L,20L,"LEADER"));
+        assertTrue(actual.canWithdraw(1L,30L,"PROMOTER"));
+        assertFalse(actual.canWithdraw(2L,30L,"PROMOTER"));
+        assertFalse(actual.canWithdraw(1L,10L,"CHANNEL"));
+    }
 }

@@ -6,6 +6,7 @@ import com.wuling.common.mq.MqConstants;
 import com.wuling.common.mq.MqIdempotent;
 import com.wuling.common.mq.event.OrderRefundedEvent;
 import com.wuling.finance.service.LedgerService;
+import com.wuling.finance.service.RefundLedgerDispatcher;
 import org.springframework.amqp.core.Message;
 import org.springframework.amqp.rabbit.annotation.RabbitListener;
 import org.springframework.stereotype.Component;
@@ -29,10 +30,10 @@ public class OrderRefundedReverseConsumer extends AbstractMqConsumer {
     @RabbitListener(queues = MqConstants.FINANCE_REVERSE_QUEUE)
     public void onOrderRefunded(Message message, Channel channel) {
         FinanceMqEventReader.ensureStableMessageId(message, objectMapper, "REVERSE");
-        consume(message, channel, msg -> {
+        consumeAfterSuccess(message, channel, msg -> {
             OrderRefundedEvent event = FinanceMqEventReader.read(objectMapper, msg, OrderRefundedEvent.class);
-            if (event.getOrderNo() == null) {
-                throw new IllegalArgumentException("退款冲正事件缺少 orderNo");
+            if (event.getOrderNo() == null || event.getRefundNo()==null || event.getRefundNo().isBlank()) {
+                throw new IllegalArgumentException("退款冲正事件缺少原订单或退款单号");
             }
             int ratio = event.getRefundRatio() == null ? 10000 : event.getRefundRatio();
             // 易宝渠道：先把已分给经营者的份额从子商户归还给平台，再冲正本地余额。
@@ -42,16 +43,7 @@ public class OrderRefundedReverseConsumer extends AbstractMqConsumer {
                 ledgerService.returnDividedBeforeRefund(event.getOrderId(), event.getOrderNo(),
                         event.getRefundNo(), ratio);
             }
-            if (event.getSubjectRefundAmounts() != null) {
-                ledgerService.reverseMallAfterSale(event.getOrderNo(), event.getRefundNo(), ratio,
-                        event.getSubjectRefundAmounts(),
-                        event.getPlatformCommissionRefund() == null ? 0L : event.getPlatformCommissionRefund(),
-                        event.getPlatformBonusRefund() == null ? 0L : event.getPlatformBonusRefund(),
-                        event.getPlatformCommissionOriginal() == null ? 0L : event.getPlatformCommissionOriginal(),
-                        event.getPlatformBonusOriginal() == null ? 0L : event.getPlatformBonusOriginal());
-            } else {
-                ledgerService.reverseForOrder(event.getOrderNo(), event.getRefundNo(), ratio);
-            }
+            RefundLedgerDispatcher.apply(ledgerService,event);
             log.info("退款冲正完成 orderNo={} refundNo={}", event.getOrderNo(), event.getRefundNo());
         });
     }

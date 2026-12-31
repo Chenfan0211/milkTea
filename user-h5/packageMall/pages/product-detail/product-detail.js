@@ -47,9 +47,10 @@ Page(
 
       loadProduct() {
         this.setData({ loading: true, error: '' });
-        Promise.all([api.fetchMallProductDetail(this.data.productId), mall.fetchLeaderBuyer()])
-          .then(([detail, leaderBuyer]) => {
-            const product = mall.normalizeDetail(detail, leaderBuyer);
+        api
+          .fetchMallProductDetail(this.data.productId)
+          .then(detail => {
+            const product = mall.normalizeDetail(detail);
             const selectedSku = product.skus.find(sku => !sku.soldOut) || product.skus[0] || null;
             this.setData({
               loading: false,

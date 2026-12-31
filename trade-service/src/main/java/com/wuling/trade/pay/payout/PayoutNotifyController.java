@@ -40,6 +40,8 @@ public class PayoutNotifyController {
     private final WxPayNotifyService notifyService;
     private final PayoutResultForwarder forwarder;
     private final ObjectMapper objectMapper;
+    @org.springframework.beans.factory.annotation.Value("${app.pay.callback-secret:}")
+    private String payoutSecret;
 
     public PayoutNotifyController(WxPayNotifyService notifyService,
                                   PayoutResultForwarder forwarder,
@@ -74,17 +76,29 @@ public class PayoutNotifyController {
                 for (JsonNode detail : details) {
                     String outDetailNo = text(detail, "out_detail_no");
                     String detailStatus = text(detail, "detail_status");
-                    if (!StringUtils.hasText(outDetailNo)) {
+                    if (!StringUtils.hasText(outDetailNo) || !("B"+outDetailNo).equals(text(root,"out_batch_no"))) {
                         continue;
                     }
                     boolean success = "SUCCESS".equalsIgnoreCase(detailStatus);
+                    if (!success && !"FAIL".equalsIgnoreCase(detailStatus)) {
+                        continue;
+                    }
                     String failReason = success ? null : text(detail, "fail_reason");
+                    JsonNode amountNode = detail.path("transfer_amount");
+                    Long amountFen = amountNode.isIntegralNumber() && amountNode.canConvertToLong()
+                            ? amountNode.longValue() : null;
+                    String appId=text(root,"appid");
+                    String recipient=com.wuling.common.security.PayoutCardFingerprint.ofOpenid(appId,text(detail,"openid"),payoutSecret);
+                    if (recipient==null) {
+                        log.warn("微信转账通知缺少可核实收款方，等待原号查单 no={}",outDetailNo);
+                        continue;
+                    }
                     forwarder.forward(outDetailNo, success,
-                            failReason == null ? "微信转账失败" : failReason);
+                            failReason == null ? "微信转账失败" : failReason, "WXPAY", amountFen,text(root,"mchid"),success?amountFen:Long.valueOf(0L),0L,text(detail,"detail_id"),null,appId,recipient);
                 }
             } else {
                 // 无明细列表（异常报文）：记日志，按成功应答避免微信无意义重试
-                log.warn("微信转账回调缺少 transfer_detail_list plaintext={}", plaintext);
+                log.warn("微信转账回调缺少 transfer_detail_list，等待主动查单");
             }
             return success();
         } catch (Exception e) {

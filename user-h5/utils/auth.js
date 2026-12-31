@@ -1,7 +1,7 @@
 const config = require('../config');
 const { request, unwrap } = require('./request');
 const referrer = require('./referrer');
-const mallLeaderShare = require('./mall-leader-share');
+const promotionShare = require('./promotion-share');
 
 /**
  * 小程序端登录态管理。
@@ -48,6 +48,7 @@ const USER_SCOPED_KEYS = [
   'milkTea:business-role-subject-name',
   'milkTea:favorite-store-ids',
   'milkTea:invest-applications',
+  'milkTea:withdraw-attempts',
   'milkTea:points:seq'
 ];
 
@@ -105,7 +106,7 @@ function saveSession(payload) {
   if (nextUserId) writeStorage(USER_ID_KEY, nextUserId);
   if (payload && payload.token) writeStorage(TOKEN_KEY, payload.token);
   if (payload) writeStorage(USER_KEY, payload);
-  if (payload && payload.token) mallLeaderShare.retryPending();
+  if (payload && payload.token) promotionShare.retryPending();
   return payload;
 }
 

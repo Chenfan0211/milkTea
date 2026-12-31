@@ -60,6 +60,7 @@ class RefundServiceStatusTest {
     private OutboxService outboxService;
     private StoredValueBalancePort storedValueBalancePort;
     private RefundService service;
+    private final java.util.concurrent.atomic.AtomicReference<Refund> insertedRefund=new java.util.concurrent.atomic.AtomicReference<>();
 
     @BeforeEach
     void setUp() {
@@ -92,6 +93,11 @@ class RefundServiceStatusTest {
         when(paymentMapper.selectOne(any(Wrapper.class))).thenReturn(originalPayment);
         when(gatewayResolver.forPayment(any())).thenReturn(paymentGateway);
         when(refundMapper.update(isNull(), any())).thenReturn(1);
+        when(refundMapper.archiveVerifiedAttempt(org.mockito.ArgumentMatchers.anyLong(),anyString(),anyString(),any())).thenReturn(1);
+        doAnswer(invocation->{Refund refund=invocation.getArgument(0);refund.setId(REFUND_ID);insertedRefund.set(refund);return 1;})
+                .when(refundMapper).insert(any(Refund.class));
+        when(refundMapper.selectOne(any(Wrapper.class))).thenAnswer(invocation->insertedRefund.get());
+        when(refundMapper.selectById(REFUND_ID)).thenAnswer(invocation->insertedRefund.get());
         DefaultListableBeanFactory beans = new DefaultListableBeanFactory();
         beans.registerSingleton("refundService", service);
         ReflectionTestUtils.setField(service, "self", beans.getBeanProvider(RefundService.class));
@@ -156,7 +162,7 @@ class RefundServiceStatusTest {
     }
 
     @Test
-    void failedGatewayMarksOrderRefundFailedAndKeepsPaid() {
+    void unacceptedGatewayRemainsPendingUntilVerifiedFailureAndKeepsPaid() {
         Order order = order(OrderService.STATUS_PAID, null);
         when(orderService.lockForUpdate(ORDER_NO)).thenReturn(order);
         when(settlementQueryPort.query(ORDER_ID)).thenReturn(settlement(false, false));
@@ -167,17 +173,27 @@ class RefundServiceStatusTest {
         doAnswer(invocation -> {
             Refund refund = invocation.getArgument(0);
             refund.setId(REFUND_ID);
+            insertedRefund.set(refund);
             return 1;
         }).when(refundMapper).insert(any(Refund.class));
 
         service.refund(ORDER_NO, "user cancel");
 
+        Refund intent=insertedRefund.get();
+        verify(paymentGateway,never()).refund(anyString(),anyString(),org.mockito.ArgumentMatchers.anyLong(),org.mockito.ArgumentMatchers.anyLong(),any());
+        assertEquals(RefundService.STATUS_REFUNDING,intent.getStatus());
+        service.processPendingRefund(ORDER_NO,intent.getRefundNo());
+        assertEquals("UNKNOWN",intent.getDispatchState());
+        assertEquals(RefundService.STATUS_REFUNDING,intent.getStatus());
+        verify(orderService,never()).markRefundFailed(order);
+        when(paymentGateway.queryRefundVerifiedAmounts(ORDER_NO,intent.getRefundNo(),AMOUNT,AMOUNT)).thenReturn("CLOSED");
+        service.processPendingRefund(ORDER_NO,intent.getRefundNo());
         verify(orderService).markRefundFailed(order);
         assertEquals(OrderService.STATUS_PAID, order.getStatus());
     }
 
     @Test
-    void failedGatewayKeepsCompletedOrderCompleted() {
+    void verifiedFailedGatewayKeepsCompletedOrderCompleted() {
         Order order = order(OrderService.STATUS_COMPLETED, null);
         when(orderService.lockForUpdate(ORDER_NO)).thenReturn(order);
         when(orderMapper.selectById(ORDER_ID)).thenReturn(order);
@@ -187,11 +203,17 @@ class RefundServiceStatusTest {
         doAnswer(invocation -> {
             Refund refund = invocation.getArgument(0);
             refund.setId(REFUND_ID);
+            insertedRefund.set(refund);
             return 1;
         }).when(refundMapper).insert(any(Refund.class));
 
         service.refund(ORDER_NO, "after verify");
 
+        Refund intent=insertedRefund.get();
+        service.processPendingRefund(ORDER_NO,intent.getRefundNo());
+        verify(orderService,never()).markRefundFailed(order);
+        when(paymentGateway.queryRefundVerifiedAmounts(ORDER_NO,intent.getRefundNo(),AMOUNT,AMOUNT)).thenReturn("CLOSED");
+        service.processPendingRefund(ORDER_NO,intent.getRefundNo());
         verify(orderService).markRefundFailed(order);
         assertEquals(OrderService.STATUS_COMPLETED, order.getStatus());
     }
@@ -288,11 +310,14 @@ class RefundServiceStatusTest {
         doAnswer(invocation -> {
             Refund refund = invocation.getArgument(0);
             refund.setId(REFUND_ID);
+            insertedRefund.set(refund);
             return 1;
         }).when(refundMapper).insert(any(Refund.class));
 
         service.refund(ORDER_NO, "stored value cancel");
 
+        verifyNoInteractions(storedValueBalancePort);
+        service.processPendingRefund(ORDER_NO,insertedRefund.get().getRefundNo());
         verify(storedValueBalancePort).refund(9L, AMOUNT, "REFUND:" + ORDER_NO, 9L);
         verifyNoInteractions(gatewayResolver, paymentGateway, outboxService);
     }
@@ -325,6 +350,8 @@ class RefundServiceStatusTest {
         verify(orderService).markRefundPending(order);
         verify(refundMapper).update(isNull(), any());
         assertEquals(RefundService.STATUS_REFUNDING, refund.getStatus());
+        assertEquals("READY",refund.getDispatchState());
+        verify(paymentGateway,never()).refund(anyString(),anyString(),org.mockito.ArgumentMatchers.anyLong(),org.mockito.ArgumentMatchers.anyLong(),any());
     }
     @Test
     void syncRefundStatusByRefundNoReturnsLatestStatusAndAdvanced() {
@@ -337,7 +364,7 @@ class RefundServiceStatusTest {
         when(orderMapper.selectById(ORDER_ID)).thenReturn(order);
         when(settlementQueryPort.query(ORDER_ID)).thenReturn(settlement(false, false));
         when(gatewayResolver.active()).thenReturn(paymentGateway);
-        when(paymentGateway.queryRefund(ORDER_NO, REFUND_NO)).thenReturn("SUCCESS");
+        when(paymentGateway.queryRefundVerifiedAmounts(ORDER_NO, REFUND_NO,AMOUNT,AMOUNT)).thenReturn("SUCCESS");
 
         RefundService.RefundSyncResult result = service.syncRefundStatusByRefundNo(REFUND_NO);
 
@@ -358,8 +385,8 @@ class RefundServiceStatusTest {
 
 
     @Test
-    @DisplayName("受理退款且启用即时重查时，会在短延时后主动查询推进状态")
-    void quickRecheckQueriesGatewayAfterAcceptance() throws Exception {
+    @DisplayName("已提交本地退款意图且启用即时处理时，会在提交后首次发送渠道")
+    void quickDispatchCallsGatewayOnlyAfterIntentCommit() throws Exception {
         enableQuickRecheck(0L);
 
         Order order = order(OrderService.STATUS_PAID, null);
@@ -368,20 +395,18 @@ class RefundServiceStatusTest {
         when(gatewayResolver.active()).thenReturn(paymentGateway);
         when(paymentGateway.refund(eq(ORDER_NO), anyString(), eq(AMOUNT), eq(AMOUNT), isNull()))
                 .thenReturn(new PaymentGateway.RefundApplyResult(true, "3RD1", null));
-        // 即时重查：先用 selectOne 定位退款单，再用 selectById 读最新
-        when(refundMapper.selectOne(any(Wrapper.class))).thenReturn(refund(RefundService.STATUS_REFUNDING));
-        when(refundMapper.selectById(REFUND_ID)).thenReturn(refund(RefundService.STATUS_SUCCESS));
         when(orderMapper.selectById(ORDER_ID)).thenReturn(order);
-        when(paymentGateway.queryRefund(eq(ORDER_NO), anyString())).thenReturn("SUCCESS");
         doAnswer(invocation -> {
             Refund r = invocation.getArgument(0);
             r.setId(REFUND_ID);
+            insertedRefund.set(r);
             return 1;
         }).when(refundMapper).insert(any(Refund.class));
 
         TransactionSynchronizationManager.initSynchronization();
         try {
             service.refund(ORDER_NO, null);
+            verify(paymentGateway,never()).refund(anyString(),anyString(),org.mockito.ArgumentMatchers.anyLong(),org.mockito.ArgumentMatchers.anyLong(),any());
             for (TransactionSynchronization sync : TransactionSynchronizationManager.getSynchronizations()) {
                 sync.afterCommit();
             }
@@ -395,14 +420,14 @@ class RefundServiceStatusTest {
         while (System.currentTimeMillis() < deadline) {
             try {
                 verify(paymentGateway, org.mockito.Mockito.atLeastOnce())
-                        .queryRefund(eq(ORDER_NO), anyString());
+                        .refund(eq(ORDER_NO), anyString(),eq(AMOUNT),eq(AMOUNT),isNull());
                 queried = true;
                 break;
             } catch (AssertionError ignored) {
                 Thread.sleep(20);
             }
         }
-        assertTrue(queried, "启用即时重查后应主动查询三方退款状态，避免用户长时间停留在「退款中」");
+        assertTrue(queried, "提交退款意图后即应发送原号到渠道");
     }
 
     @Test
@@ -426,6 +451,8 @@ class RefundServiceStatusTest {
         Thread.sleep(200);
 
         verify(paymentGateway, never()).queryRefund(anyString(), anyString());
+        verify(paymentGateway, never()).queryRefundVerifiedAmounts(anyString(),anyString(),org.mockito.ArgumentMatchers.anyLong(),org.mockito.ArgumentMatchers.anyLong());
+        verify(paymentGateway,never()).refund(anyString(),anyString(),org.mockito.ArgumentMatchers.anyLong(),org.mockito.ArgumentMatchers.anyLong(),any());
     }
 
     /** 通过反射设置 {@code quickRecheckEnabled / quickRecheckDelayMs}，避免为测试污染生产代码。 */

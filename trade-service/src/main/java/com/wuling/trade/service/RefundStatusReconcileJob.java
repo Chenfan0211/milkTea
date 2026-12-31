@@ -42,6 +42,7 @@ public class RefundStatusReconcileJob {
     private final RefundService refundService;
     private final boolean enabled;
     private final int batchSize;
+    private long afterId;
     /** 退款单「多大年纪」才允许被主动查询（分钟）；越小越早接管，但过小会与正常回调重复查询。 */
     @Value("${app.refund-reconcile.query-after-minutes:1}")
     private long queryAfterMinutes = DEFAULT_QUERY_AFTER_MINUTES;
@@ -70,7 +71,7 @@ public class RefundStatusReconcileJob {
     }
 
     /** 单轮扫描，便于测试与运维手动触发。 */
-    public int sweep() {
+    public synchronized int sweep() {
         if (!enabled) {
             return 0;
         }
@@ -79,11 +80,20 @@ public class RefundStatusReconcileJob {
                 new LambdaQueryWrapper<Refund>()
                         .eq(Refund::getStatus, RefundService.STATUS_REFUNDING)
                         .lt(Refund::getApplyTime, deadline)
+                        .gt(Refund::getId,afterId)
+                        .orderByAsc(Refund::getId)
                         .last("limit " + Math.max(1, batchSize)));
+        if(pendings.isEmpty() && afterId!=0){
+            afterId=0;
+            pendings=refundMapper.selectList(new LambdaQueryWrapper<Refund>()
+                    .eq(Refund::getStatus,RefundService.STATUS_REFUNDING).lt(Refund::getApplyTime,deadline)
+                    .orderByAsc(Refund::getId).last("limit " + Math.max(1,batchSize)));
+        }
         int advanced = 0;
         for (Refund refund : pendings) {
+            if(refund.getId()!=null)afterId=refund.getId();
             try {
-                if (refundService.syncRefundStatus(refund.getOrderNo(), refund.getRefundNo())) {
+                if (refundService.processPendingRefund(refund.getOrderNo(), refund.getRefundNo())) {
                     advanced++;
                 }
             } catch (Exception e) {
@@ -94,5 +104,14 @@ public class RefundStatusReconcileJob {
             log.info("退款状态主动查询兜底本轮推进 {} 条", advanced);
         }
         return advanced;
+    }
+
+    @Scheduled(cron="${app.refund-archive-reconcile.cron:20 */10 * * * ?}")
+    public void sweepArchived() {
+        if(!enabled)return;
+        for(String refundNo:refundMapper.selectArchivedDue(LocalDateTime.now().minusHours(12))){
+            try { refundService.recheckArchivedAttempt(refundNo); }
+            catch(RuntimeException failure){log.warn("已归档退款复查暂未完成 refundNo={}",refundNo);}
+        }
     }
 }

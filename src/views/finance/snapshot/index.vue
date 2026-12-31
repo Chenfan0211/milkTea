@@ -44,11 +44,18 @@ const columns: DataTableColumns<any> = [
     render: (row: any) => `¥${formatFen(row.supplierAmount)}`
   },
   {
-    title: '团长',
-    key: 'leaderAmount',
-    width: 90,
+    title: '归属佣金（历史团长）',
+    key: 'promotionCommission',
+    width: 150,
     align: 'right',
-    render: (row: any) => `¥${formatFen(row.leaderAmount)}`
+    render: (row: any) => money(splitComposition(row).isPromotion ? row.promotionCommission : row.leaderAmount)
+  },
+  {
+    title: '区域奖励',
+    key: 'promotionRegionReward',
+    width: 100,
+    align: 'right',
+    render: (row: any) => (splitComposition(row).isPromotion ? money(row.promotionRegionReward) : '—')
   },
   {
     title: '其他分佣方',
@@ -58,7 +65,7 @@ const columns: DataTableColumns<any> = [
     render: (row: any) => {
       const composition = splitComposition(row);
       const others = composition.currentParties.filter(
-        item => item.key !== 'platform' && item.key !== 'supplier' && item.key !== 'leader'
+        item => !['platform', 'supplier', 'leader', 'promotion', 'region'].includes(item.key)
       );
       if (!composition.isMall) return formatParties(others);
       if (!composition.isLegacyMall) return '—';
@@ -118,7 +125,22 @@ const detailGroups: DetailGroup[] = [
       { label: '快照号', key: 'snapshotNo' },
       { label: '订单号', key: 'orderNo' },
       { label: '订单类型', render: (r: any) => orderTypeText(r) },
-      { label: '当前口径', render: (r: any) => (r.orderType === 'MALL' ? '商城三方分账' : '门店订单分账') },
+      {
+        label: '当前口径',
+        render: (r: any) =>
+          splitComposition(r).isPromotion
+            ? '商城归属分佣'
+            : r.orderType === 'MALL'
+              ? '历史商城三方分账'
+              : '门店订单分账'
+      },
+      { label: '规则版本', key: 'promotionRuleVersion' },
+      { label: '归属人ID', key: 'promotionOwnerUserId' },
+      { label: '个人收益主体ID', key: 'promotionOwnerSubjectId' },
+      {
+        label: '佣金类型',
+        render: (r: any) => (r.promotionFirstOrder == null ? '—' : r.promotionFirstOrder ? '首单' : '复购')
+      },
       { label: '商品信息', render: (r: any) => r.summary || '—' },
       { label: '商品件数', render: (r: any) => String(r.itemCount ?? 0) },
       { label: '合计校验', render: (r: any) => totalCheckLabel(r.totalCheck) },
@@ -130,6 +152,22 @@ const detailGroups: DetailGroup[] = [
     title: '分账金额（元）',
     fields: [
       { label: '当前分佣关系', render: (r: any) => currentPartyText(r) },
+      {
+        label: '归属佣金冲回',
+        render: (r: any) => (r.refundPromotionCommission == null ? '—' : money(r.refundPromotionCommission))
+      },
+      {
+        label: '区域奖励冲回',
+        render: (r: any) => (r.refundPromotionRegionReward == null ? '—' : money(r.refundPromotionRegionReward))
+      },
+      {
+        label: '归属佣金净额',
+        render: (r: any) => (r.netPromotionCommission == null ? '—' : money(r.netPromotionCommission))
+      },
+      {
+        label: '区域奖励净额',
+        render: (r: any) => (r.netPromotionRegionReward == null ? '—' : money(r.netPromotionRegionReward))
+      },
       { label: '平台分佣', render: (r: any) => money(r.platformCommission) },
       { label: '平台提成', render: (r: any) => money(r.platformBonus) },
       { label: '平台合计', render: (r: any) => money(r.platformAmount) },

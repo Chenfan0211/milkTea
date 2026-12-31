@@ -53,6 +53,10 @@ public class DivideRetryJob {
             return;
         }
         try {
+            int confirmed = orderDivideService.reconcileProcessingDivides(BATCH_LIMIT);
+            if (confirmed > 0) log.info("分账查单确认 {} 条结算记录", confirmed);
+            int reviewed=orderDivideService.reconcileConfirmedDivides(BATCH_LIMIT);
+            if (reviewed>0) log.warn("历史直付分账复核状态变化 {} 条结算记录",reviewed);
             int attempted = orderDivideService.retryPendingDivides(BATCH_LIMIT);
             if (attempted > 0) {
                 log.info("分账重试任务处理 {} 笔订单", attempted);

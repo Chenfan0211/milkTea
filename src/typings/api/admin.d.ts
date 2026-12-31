@@ -192,6 +192,16 @@ declare namespace Api {
       investorAmount: number;
       supplierAmount: number;
       leaderAmount: number;
+      promotionRuleVersion?: number | string | null;
+      promotionOwnerUserId?: number | null;
+      promotionOwnerSubjectId?: number | null;
+      promotionFirstOrder?: boolean | null;
+      promotionCommission?: number | null;
+      promotionRegionReward?: number | null;
+      refundPromotionCommission?: number | null;
+      refundPromotionRegionReward?: number | null;
+      netPromotionCommission?: number | null;
+      netPromotionRegionReward?: number | null;
       platformCommission: number;
       platformBonus: number;
       totalCheck: string;

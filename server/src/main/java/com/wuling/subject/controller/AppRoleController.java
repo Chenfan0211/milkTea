@@ -54,6 +54,8 @@ public class AppRoleController {
 
     private final BizSubjectMapper bizSubjectMapper;
     private final JdbcTemplate jdbcTemplate;
+    @org.springframework.beans.factory.annotation.Value("${app.mall.promotion.enabled:true}")
+    private boolean promotionEnabled;
 
     public AppRoleController(BizSubjectMapper bizSubjectMapper, JdbcTemplate jdbcTemplate) {
         this.bizSubjectMapper = bizSubjectMapper;
@@ -99,7 +101,7 @@ public class AppRoleController {
         if (boundSubjectId != null) {
             BizSubject subject = bizSubjectMapper.selectById(boundSubjectId);
             String roleId = roleIdOf(subject == null ? null : subject.getSubjectType());
-            if (roleId != null) {
+            if (roleId != null && !(promotionEnabled && "leader".equals(roleId))) {
                 roles.add(toRoleEntry(roleId, "active", subject));
             }
         }
@@ -113,7 +115,7 @@ public class AppRoleController {
             Object subjectIdValue = grant.get("subject_id");
             Long subjectId = subjectIdValue == null ? null : ((Number) subjectIdValue).longValue();
             String roleId = roleIdOf(String.valueOf(roleCode == null ? "" : roleCode));
-            if (roleId == null) {
+            if (roleId == null || (promotionEnabled && "leader".equals(roleId))) {
                 continue;
             }
             boolean exists = roles.stream().anyMatch(item -> roleId.equals(item.get("roleId")));

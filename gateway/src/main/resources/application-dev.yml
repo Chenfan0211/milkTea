@@ -50,7 +50,7 @@ spring:
         - id: trade-app
           uri: http://127.0.0.1:8084
           predicates:
-            - Path=/api/v1/app/orders/**,/api/v1/app/orders,/api/v1/app/payments/**
+            - Path=/api/v1/app/orders/**,/api/v1/app/orders,/api/v1/app/mall/orders/**,/api/v1/app/mall/orders,/api/v1/app/mall/checkout/quote,/api/v1/app/mall/after-sales,/api/v1/app/mall/after-sales/**,/api/v1/app/payments/**,/api/v1/app/payout/notify,/api/v1/app/yeepay/**
         - id: trade-admin
           uri: http://127.0.0.1:8084
           predicates:

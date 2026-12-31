@@ -70,6 +70,9 @@ public class WechatPayGateway implements PaymentGateway {
         return "WXPAY";
     }
 
+    @Override
+    public String fundMerchantNo() { return properties.getMchId(); }
+
     /**
      * 旧接口：微信支付没有「仅返回交易号」的语义，故不支持。
      *
@@ -269,6 +272,20 @@ public class WechatPayGateway implements PaymentGateway {
     }
     @Override
     public String queryRefund(String orderNo, String refundNo) {
+        return queryRefundStatus(orderNo,refundNo,null,null,false);
+    }
+
+    @Override
+    public String queryRefundVerifiedAmount(String orderNo,String refundNo,long expectedAmount) {
+        return queryRefundStatus(orderNo,refundNo,expectedAmount,expectedAmount,false);
+    }
+
+    @Override
+    public String queryRefundVerifiedAmounts(String orderNo,String refundNo,long expectedAmount,long originalAmount) {
+        return queryRefundStatus(orderNo,refundNo,expectedAmount,originalAmount,true);
+    }
+
+    private String queryRefundStatus(String orderNo,String refundNo,Long expectedAmount,Long originalAmount,boolean allowNotFound) {
         if (!StringUtils.hasText(orderNo) || !StringUtils.hasText(refundNo)) {
             return null;
         }
@@ -276,10 +293,18 @@ public class WechatPayGateway implements PaymentGateway {
         request.setOutRefundNo(refundNo);
         try {
             Refund refund = refundService.queryByOutRefundNo(request);
-            if (refund == null || refund.getStatus() == null) {
+            if (refund == null || refund.getStatus() == null || !orderNo.equals(refund.getOutTradeNo())
+                    || !refundNo.equals(refund.getOutRefundNo())) {
                 return null;
             }
+            if(expectedAmount!=null && (refund.getAmount()==null || !originalAmount.equals(refund.getAmount().getTotal())
+                    || !expectedAmount.equals(refund.getAmount().getRefund()) || !"CNY".equals(refund.getAmount().getCurrency()))) return null;
             return refund.getStatus().name();
+        } catch(com.wechat.pay.java.core.exception.ServiceException error) {
+            // 只有退款查询明确 RESOURCE_NOT_EXISTS 才允许原单原参数再次提交（微信退款最佳实践）。
+            if(allowNotFound && error.getHttpStatusCode()==404 && "RESOURCE_NOT_EXISTS".equals(error.getErrorCode()))return "NOT_FOUND";
+            log.warn("微信退款状态查询待核证 orderNo={} refundNo={}",orderNo,refundNo);
+            return null;
         } catch (Exception e) {
             log.warn("微信退款状态查询失败 orderNo={} refundNo={} err={}",
                     orderNo, refundNo, e.getMessage());

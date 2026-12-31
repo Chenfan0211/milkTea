@@ -4,6 +4,7 @@ defineOptions({
 });
 
 import AdminListPage from '@/views/_shared/AdminListPage.vue';
+import { computed } from 'vue';
 import type { AdminListConfig, SearchField } from '@/views/_shared/types';
 import type { DataTableColumns } from 'naive-ui';
 import { useRoute } from 'vue-router';
@@ -34,6 +35,14 @@ const renderSettlementStatus = (row: any) => {
   return missing;
 };
 
+const promotionBizLabels: Record<string, string> = {
+  PROMOTION_COMMISSION: '商城归属佣金',
+  PROMOTION_REGION: '区域奖励',
+  PROMOTION_DIVIDEND: '每日分红',
+  PROMOTION_REFUND: '推广收益冲正',
+  YEEPAY_FUND_FEE: '易宝资金划转手续费'
+};
+
 const columns: DataTableColumns<any> = [
   { title: '账户', key: 'accountName', minWidth: 180, render: (row: any) => textOrMissing(row.accountName) },
   {
@@ -41,6 +50,12 @@ const columns: DataTableColumns<any> = [
     key: 'type',
     width: 88,
     render: renderTag('type', typeMap)
+  },
+  {
+    title: '业务来源',
+    key: 'bizType',
+    width: 135,
+    render: row => promotionBizLabels[String(row.bizType)] ?? textOrMissing(row.bizType)
   },
   {
     title: '结算状态',
@@ -130,7 +145,7 @@ const searchFields: SearchField[] = [
   }
 ];
 
-const config: AdminListConfig = {
+const config = computed<AdminListConfig>(() => ({
   title: '资金流水',
   refreshOnEnter: false,
   // 「经营方」筛选下拉与列表列都按 subjectId 解析名称，需预加载 subjects / subjectAccounts
@@ -152,11 +167,11 @@ const config: AdminListConfig = {
     });
     return { data: result.records, total: result.total };
   }
-};
+}));
 </script>
 
 <template>
-  <AdminListPage :config="config" />
+  <AdminListPage :key="String(route.query.subjectId || '')" :config="config" />
 </template>
 
 <style scoped></style>

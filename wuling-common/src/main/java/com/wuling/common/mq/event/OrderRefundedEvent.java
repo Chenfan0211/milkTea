@@ -32,6 +32,13 @@ public class OrderRefundedEvent implements Serializable {
     private Long platformBonusRefund;
     private Long platformCommissionOriginal;
     private Long platformBonusOriginal;
+    private Long promotionCommissionRefund;
+    private Long promotionRegionRefund;
+
+    public Long getPromotionCommissionRefund() { return promotionCommissionRefund; }
+    public void setPromotionCommissionRefund(Long value) { promotionCommissionRefund = value; }
+    public Long getPromotionRegionRefund() { return promotionRegionRefund; }
+    public void setPromotionRegionRefund(Long value) { promotionRegionRefund = value; }
 
     public String getOrderNo() {
         return orderNo;

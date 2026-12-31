@@ -34,6 +34,14 @@
               </view>
             </block>
           </view>
+          <view wx:if="{{loggedIn}}" class="user-card__promotion" bindtap="handlePromotionQrTap" aria-role="button" aria-label="{{promotionQrError ? '重试加载推广码' : '查看我的推广码'}}">
+            <image wx:if="{{promotionQr}}" class="user-card__code" src="{{promotionQr}}" data-src="{{promotionQr}}" mode="aspectFit" binderror="handlePromotionQrError" aria-label="我的专属微信小程序码" />
+            <view wx:else class="user-card__code user-card__code--placeholder">
+              <image class="user-card__code-icon" src="/assets/icons/lucide/qr-code.svg" mode="aspectFit" />
+              <text>{{promotionQrError ? '点击重试' : '加载中'}}</text>
+            </view>
+            <text class="user-card__promotion-label">推广码</text>
+          </view>
         </view>
         <!-- 会员等级进度：仅登录后展示（置于用户卡片内） -->
         <view wx:if="{{authStateLevel !== 'anonymous'}}" class="progress" bindtap="openMemberRights" aria-role="button" aria-label="查看会员权益">
@@ -45,6 +53,28 @@
             <view class="progress__value" style="width: {{progressPercent}}%;"></view>
           </view>
           <text class="progress__count">{{progressCurrent}}/{{progressTarget}}</text>
+        </view>
+      </view>
+
+      <view wx:if="{{authStateLevel !== 'anonymous'}}" class="profile-card promotion-entry">
+        <view class="promotion-entry__head" data-tab="tiers" bindtap="openPromotion" aria-role="button" aria-label="查看推广等级">
+          <view>
+            <text class="promotion-entry__title">商城推广</text>
+            <text class="promotion-entry__label">{{promotionProfile.levelName || '查看推广等级'}}</text>
+          </view>
+          <image src="/assets/icons/lucide/chevron-right.svg" class="promotion-entry__icon" mode="aspectFit" />
+        </view>
+        <view class="promotion-entry__actions">
+          <view data-tab="profile" bindtap="openPromotion" aria-role="button" aria-label="查看我的推广码">
+            <image src="/assets/icons/lucide/qr-code.svg" class="promotion-entry__icon" mode="aspectFit" /><text>推广码</text>
+          </view>
+          <view data-tab="fans" bindtap="openPromotion" aria-role="button" aria-label="查看直属粉丝">
+            <image src="/assets/icons/lucide/users.svg" class="promotion-entry__icon" mode="aspectFit" /><text>我的粉丝</text>
+            <text class="promotion-entry__count">{{promotionProfile ? promotionProfile.fanCount : '—'}} 人</text>
+          </view>
+          <view data-tab="income" bindtap="openPromotion" aria-role="button" aria-label="查看个人收益">
+            <image src="/assets/icons/lucide/wallet.svg" class="promotion-entry__icon" mode="aspectFit" /><text>个人收益</text>
+          </view>
         </view>
       </view>
 

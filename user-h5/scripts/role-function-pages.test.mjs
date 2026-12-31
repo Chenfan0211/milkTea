@@ -853,7 +853,16 @@ const { buildWithdrawTimeline } = require(path.join(root, 'utils/roles.js'));
 const backendWithdrawals = [
   { id: 1, withdrawNo: 'WD202609200003', amount: 50000, fee: 0, status: 'APPLIED', applyTime: '2026-09-20 15:42:08' },
   { id: 2, withdrawNo: 'WD202609190002', amount: 8800, fee: 0, status: 'APPROVED', applyTime: '2026-09-19 11:08:36' },
-  { id: 3, withdrawNo: 'WD202609120001', amount: 120000, fee: 600, status: 'PAID', applyTime: '2026-09-12 09:24:15' },
+  {
+    id: 3,
+    withdrawNo: 'WD202609120001',
+    amount: 120000,
+    fee: 600,
+    actualReceivedAmount: 119400,
+    fundChannel: 'YEEPAY',
+    status: 'PAID',
+    applyTime: '2026-09-12 09:24:15'
+  },
   {
     id: 4,
     withdrawNo: 'WD202609050001',
@@ -873,7 +882,11 @@ for (const raw of backendWithdrawals) {
   );
   // 金额：分 -> 元，且到账额 = 金额 - 手续费
   assert.equal(mapped.amount, '¥' + (raw.amount / 100).toFixed(2), 'amount must be converted from fen');
-  assert.equal(mapped.arrivalText, '¥' + ((raw.amount - raw.fee) / 100).toFixed(2), 'arrival must subtract the fee');
+  assert.equal(
+    mapped.arrivalText,
+    raw.actualReceivedAmount == null ? '待确认' : '¥' + (raw.actualReceivedAmount / 100).toFixed(2),
+    'arrival must reflect actual channel confirmation'
+  );
   assert.ok(/^WD\d+$/.test(mapped.orderNo), 'withdraw order no must follow the WD + digits format');
 
   const timeline = buildWithdrawTimeline(mapped);

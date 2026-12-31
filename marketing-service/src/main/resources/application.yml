@@ -70,6 +70,8 @@ logging:
     console: '%d{yyyy-MM-dd HH:mm:ss.SSS} [%thread] %-5level %logger{36} - %msg%n'
 
 app:
+  pay:
+    callback-secret: ${PAY_CALLBACK_SECRET:}
   # ---------- 微信小程序营销订阅消息 ----------
   wx:
     app-id: ${WX_APP_ID:wx7d78d69cd175812e}

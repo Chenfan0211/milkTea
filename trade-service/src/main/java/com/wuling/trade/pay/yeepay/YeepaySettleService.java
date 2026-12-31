@@ -8,6 +8,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Service;
 
+import java.math.BigDecimal;
 import java.util.HashMap;
 import java.util.Map;
 
@@ -46,17 +47,25 @@ public class YeepaySettleService {
     }
 
     /**
-     * 申请结算当前全部可结算金额。
+     * 申请精确金额结算。AMOUNT 模式仅适用于已开通班次结算的商户。
      *
      * @param merchantNo      经营者子商户编号
      * @param settleRequestNo 结算请求号（唯一，幂等键，本项目用提现单号）
      */
-    public SettleResult selfSettle(String merchantNo, String settleRequestNo) {
+    public SettleResult selfSettle(String merchantNo, String settleRequestNo, Long amountFen) {
+        if (!properties.isAmountSettlementEnabled()) {
+            return new SettleResult(false, null, null, "未确认易宝班次结算产品支持指定金额结算");
+        }
+        if (merchantNo == null || merchantNo.isBlank() || settleRequestNo == null || settleRequestNo.isBlank()
+                || amountFen == null || amountFen <= 0) {
+            return new SettleResult(false, null, null, "指定金额结算缺少必要参数");
+        }
         Map<String, String> params = new HashMap<>();
         params.put("parentMerchantNo", properties.getMerchantNo());
         params.put("merchantNo", merchantNo);
         params.put("settleRequestNo", settleRequestNo);
-        params.put("operatePeriod", "ALL");
+        params.put("operatePeriod", "AMOUNT");
+        params.put("settleAmount", BigDecimal.valueOf(amountFen, 2).toPlainString());
         params.put("notifyUrl", properties.notifyUrl("/api/v1/app/yeepay/notify/settle"));
         try {
             YopResponse response = apiClient.post(PATH_APPLY, params);
@@ -64,21 +73,30 @@ public class YeepaySettleService {
             String code = text(root, "code");
             if (!"000000".equals(code)) {
                 String message = text(root, "message");
-                log.warn("易宝结算未受理 merchantNo={} requestNo={} code={} msg={}",
+                log.warn("易宝结算受理结果待确认 merchantNo={} requestNo={} code={} msg={}",
                         merchantNo, settleRequestNo, code, message);
-                return new SettleResult(false, null, null,
-                        message == null ? "结算失败（" + code + "）" : message);
+                return new SettleResult(true, null, "PROCESSING", "结算申请待查单确认（" + code + "）");
+            }
+            if (!merchantNo.equals(text(root, "merchantNo"))
+                    || !settleRequestNo.equals(text(root, "settleRequestNo"))) {
+                return new SettleResult(true, null, "PROCESSING", "结算受理响应与请求不一致，待查单确认");
             }
             return new SettleResult(true, text(root, "yeepayFlowNo"), "PROCESSING", null);
         } catch (Exception e) {
             log.error("易宝结算调用异常 merchantNo={} requestNo={} err={}",
                     merchantNo, settleRequestNo, e.getMessage());
-            return new SettleResult(false, null, null, "结算请求异常：" + e.getMessage());
+            return new SettleResult(true, null, "PROCESSING", "结算请求结果待确认：" + e.getMessage());
         }
+    }
+
+    /** 兼容历史内部调用，但缺少指定金额时不发出结算请求。 */
+    public SettleResult selfSettle(String merchantNo, String settleRequestNo) {
+        return selfSettle(merchantNo, settleRequestNo, null);
     }
 
     /** 查询结算记录（补偿回调丢失）。 */
     public SettleQueryResult queryRecords(String merchantNo, String settleRequestNo) {
+        if (merchantNo == null || merchantNo.isBlank() || settleRequestNo == null || settleRequestNo.isBlank()) return null;
         Map<String, String> params = new HashMap<>();
         params.put("parentMerchantNo", properties.getMerchantNo());
         params.put("merchantNo", merchantNo);
@@ -86,13 +104,72 @@ public class YeepaySettleService {
         try {
             YopResponse response = apiClient.get(PATH_RECORDS, params);
             JsonNode root = parse(response);
-            return new SettleQueryResult(text(root, "status"), text(root, "message"));
+            if (!"000000".equals(text(root, "code")) || !merchantNo.equals(text(root, "merchantNo"))) return null;
+            if ((text(root,"parentMerchantNo")!=null && !java.util.Objects.equals(properties.getMerchantNo(),text(root,"parentMerchantNo")))
+                    || (text(root,"settleRequestNo")!=null && !settleRequestNo.equals(text(root,"settleRequestNo")))) return null;
+            JsonNode records = root.path("settleRecordQueryDtos");
+            // 按唯一请求号查单时必须唯一，避免错误合并另一个结算订单。
+            if (!records.isArray() || records.size() != 1) return null;
+            JsonNode record = records.get(0);
+            if (text(record,"settleRequestNo")!=null && !settleRequestNo.equals(text(record,"settleRequestNo"))) return null;
+            if (text(record, "summaryNo") == null || text(record, "summaryNo").isBlank()) return null;
+            String status = text(record, "status");
+            JsonNode details = record.path("settleRecordDetailsDtos");
+            Long amountFen = null;
+            Long actualReceivedFen = null;
+            Long feeFen = null;
+            if ("SUCCESS".equals(status)) {
+                Long gross = yuanToFen(record, "settleAmount");
+                Long real = yuanToFen(record, "realAmount");
+                Long fee = yuanToFen(record, "realFee");
+                if (gross == null || gross <= 0 || real == null || real <= 0 || fee == null || fee < 0
+                        || gross != Math.addExact(real, fee) || !allDetailsSettled(details, real)) return null;
+                amountFen = gross;
+                actualReceivedFen = real;
+                feeFen = fee;
+            } else if ("SETTLE_FAIL".equals(status)) {
+                // 部分到账或状态不明时不能整笔解冻。
+                Long real = yuanToFen(record, "realAmount");
+                Long fee = yuanToFen(record,"realFee");
+                Long gross = yuanToFen(record,"settleAmount");
+                if (gross==null || gross<=0 || real == null || real != 0L || fee==null || fee!=0L || !allDetailsFailed(details)) return null;
+                amountFen=gross;
+                actualReceivedFen=0L;
+                feeFen=0L;
+            }
+            return new SettleQueryResult(status, text(record, "statusDesc"), amountFen, actualReceivedFen, feeFen, text(record,"summaryNo"));
         } catch (Exception e) {
             log.warn("查询易宝结算记录失败 merchantNo={} requestNo={} err={}",
                     merchantNo, settleRequestNo, e.getMessage());
             return null;
         }
     }
+
+    @org.springframework.beans.factory.annotation.Value("${app.pay.callback-secret:}")
+    private String payoutProofSecret;
+
+    /** 易宝结算方向查询：仅接受唯一、全额、完整卡号和户名匹配的收款账户。 */
+    public boolean settlementDirectionMatches(String merchant, String fingerprint, String accountName) {
+        if (fingerprint == null || fingerprint.isBlank() || accountName == null || accountName.isBlank()) return false;
+        try {
+            JsonNode root = parse(apiClient.get("/rest/v1.0/settle/settle-way/query", Map.of("parentMerchantNo", properties.getMerchantNo(), "merchantNo",merchant)));
+            if (!"000000".equals(text(root,"code")) || !merchant.equals(text(root,"merchantNo"))
+                    || !properties.getMerchantNo().equals(text(root,"parentMerchantNo"))) return false;
+            JsonNode ways = root.path("merchantSettleWayQueryDtos");
+            if (!ways.isArray() || ways.size()!=1) return false;
+            JsonNode way = ways.get(0);
+            String verified = com.wuling.common.security.PayoutCardFingerprint.of(text(way,"bankCardNo"),payoutProofSecret);
+            return fingerprint.equals(verified) && accountName.equals(text(way,"accountName"))
+                    && new BigDecimal(way.path("settleRatio").asText()).compareTo(new BigDecimal("100")) == 0;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    public boolean supportsAmountSettlement() { return properties.isAmountSettlementEnabled(); }
+
+    boolean matchesParent(String originalParent) { return originalParent!=null && !originalParent.isBlank() && originalParent.equals(properties.getMerchantNo()); }
+    String currentParentMerchantNo() { return properties.getMerchantNo(); }
 
     /** 查询待结算金额（对账用，不参与资金逻辑）。 */
     public long querySettlableAmountFen(String merchantNo) {
@@ -108,7 +185,7 @@ public class YeepaySettleService {
                 return 0L;
             }
             // 易宝返回元（两位小数），转为分
-            return Math.round(Double.parseDouble(amount) * 100);
+            return new BigDecimal(amount).movePointRight(2).longValueExact();
         } catch (Exception e) {
             log.warn("查询易宝待结算金额失败 merchantNo={} err={}", merchantNo, e.getMessage());
             return 0L;
@@ -131,11 +208,44 @@ public class YeepaySettleService {
         return value.isMissingNode() || value.isNull() ? null : value.asText();
     }
 
+    static Long yuanToFen(JsonNode node, String field) {
+        JsonNode value = node.path(field);
+        if (value.isMissingNode() || value.isNull()) return null;
+        return new BigDecimal(value.asText()).movePointRight(2).longValueExact();
+    }
+
+    private boolean allDetailsSettled(JsonNode details, long realAmount) {
+        if (!details.isArray() || details.isEmpty()) return false;
+        long total = 0;
+        for (JsonNode detail : details) {
+            String status = text(detail, "status");
+            if (!("REMIT_SUCCESS".equals(status) || "SUCCESS".equals(status))
+                    || !detail.path("correct").isBoolean() || detail.path("correct").asBoolean()) return false;
+            String accountType = text(detail, "accountType");
+            if (!java.util.Set.of("DEBIT_CARD", "PUBLIC_CARD", "PASSBOOK", "UNIT_SETTLE_CARD", "BANKACCOUNT")
+                    .contains(accountType == null ? "" : accountType)) return false;
+            Long paid = yuanToFen(detail, "realAmount");
+            if (paid == null || paid <= 0) return false;
+            total = Math.addExact(total, paid);
+        }
+        return total == realAmount;
+    }
+
+    private boolean allDetailsFailed(JsonNode details) {
+        if (!details.isArray() || details.isEmpty()) return false;
+        for (JsonNode detail : details) {
+            String status = text(detail, "status");
+            if (!("REMIT_FAIL".equals(status) || "ACCOUNTING_FAIL".equals(status))) return false;
+        }
+        return true;
+    }
+
     /** 结算结果。 */
     public record SettleResult(boolean accepted, String yeepayFlowNo, String status, String failReason) {
     }
 
     /** 结算查询结果。 */
-    public record SettleQueryResult(String status, String message) {
+    public record SettleQueryResult(String status, String message, Long amountFen, Long actualReceivedFen, Long feeFen, String providerSettlementNo) {
+        public SettleQueryResult(String status, String message, Long amountFen) { this(status,message,amountFen,null,null,null); }
     }
 }

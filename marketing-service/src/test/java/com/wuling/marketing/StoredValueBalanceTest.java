@@ -45,6 +45,7 @@ class StoredValueBalanceTest {
                     if ("addBalance".equals(method.getName())) {
                         return affected;
                     }
+                    if("lockBalanceUser".equals(method.getName()))return args[0];
                     throw new UnsupportedOperationException(method.getName());
                 });
     }
@@ -122,6 +123,7 @@ class StoredValueBalanceTest {
                 AppUserMapper.class.getClassLoader(),
                 new Class<?>[]{AppUserMapper.class},
                 (InvocationHandler) (proxy, method, args) -> {
+                    if("lockBalanceUser".equals(method.getName()))return args[0];
                     if ("addBalance".equals(method.getName())) {
                         capturedDelta.set((Long) args[1]);
                         return 1;

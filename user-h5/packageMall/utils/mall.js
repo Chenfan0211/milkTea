@@ -1,5 +1,4 @@
 const api = require('../../utils/api');
-const auth = require('../../utils/auth-state');
 const { resolveAssetUrl } = require('../../utils/asset-url');
 const { parseDate, formatDateTime } = require('../../utils/date-format');
 const { requestOrderPayment } = require('../../utils/order-payment');
@@ -35,23 +34,9 @@ function moneyText(fen) {
   return ((Number.isFinite(value) ? Math.round(value) : 0) / 100).toFixed(2);
 }
 
-// ----------------------------------------------------------------
-// 商品展示价与结算口径一致：团长按基础售价，普通用户加分销佣金。
-// 最终成交价仍以服务端 /mall/checkout/quote 为准。
-// ----------------------------------------------------------------
+// 商品基础售价统一展示，折后成交金额以服务端结算报价为准。
 function effectivePrice(salePrice) {
   return Number(salePrice) || 0;
-}
-
-function fetchLeaderBuyer() {
-  if (!auth.isLoggedIn()) return Promise.resolve(false);
-  return api
-    .fetchMyRoles()
-    .then(data =>
-      (Array.isArray(data && data.roles) ? data.roles : []).some(
-        role => role.roleId === 'leader' && role.status === 'active'
-      )
-    );
 }
 
 function priceText(fen) {
@@ -61,7 +46,7 @@ function priceText(fen) {
 /**
  * 购物车最终单价是否发生变化。
  *
- * 首次从商品详情加购时只有 SKU 基础售价，尚未记录非团长的分销佣金；
+ * 首次从商品详情加购时只有 SKU 基础售价，尚未记录服务端最终报价；
  * 因此没有历史 unitPrice 时不能提示改价。只有已经确认过的最终单价
  * 与当前报价不同时，才属于真正的价格变化。
  */
@@ -98,11 +83,11 @@ function categoryIconUrl(value) {
   return resolveAssetUrl(value) || CATEGORY_PLACEHOLDER_IMAGE;
 }
 
-function normalizeProduct(product, leaderBuyer = false) {
+function normalizeProduct(product) {
   const source = product || {};
   const availableStock = Math.max(0, Number(source.availableStock) || 0);
   const soldOut = Boolean(source.soldOut) || availableStock <= 0;
-  const minPrice = effectivePrice(leaderBuyer ? source.minPrice : (source.minCustomerPrice ?? source.minPrice));
+  const minPrice = effectivePrice(source.minPrice);
   const originalPrice = Number(source.originalPrice) || 0;
   const image = imageUrl(source.coverImage, 'thumb');
   const galleryImages = (Array.isArray(source.galleryImages) ? source.galleryImages : [])
@@ -123,12 +108,12 @@ function normalizeProduct(product, leaderBuyer = false) {
   });
 }
 
-function normalizeSku(sku, leaderBuyer = false) {
+function normalizeSku(sku) {
   const source = sku || {};
   const availableStock = Math.max(0, Number(source.availableStock) || 0);
   const rawSalePrice = Number(source.salePrice) || 0;
   const salePrice = effectivePrice(rawSalePrice);
-  const displayPrice = salePrice + (leaderBuyer ? 0 : Number(source.distributionCommission) || 0);
+  const displayPrice = salePrice;
   const originalPrice = Number(source.originalPrice) || 0;
   return Object.assign({}, source, {
     id: Number(source.id),
@@ -144,9 +129,9 @@ function normalizeSku(sku, leaderBuyer = false) {
   });
 }
 
-function normalizeDetail(detail, leaderBuyer = false) {
+function normalizeDetail(detail) {
   const source = detail || {};
-  const skus = (Array.isArray(source.skus) ? source.skus : []).map(sku => normalizeSku(sku, leaderBuyer));
+  const skus = (Array.isArray(source.skus) ? source.skus : []).map(sku => normalizeSku(sku));
   const minPrice = skus.length ? Math.min(...skus.map(sku => sku.displayPrice)) : effectivePrice(source.minPrice);
   const originalPrice = Number(source.originalPrice) || (skus[0] ? skus[0].originalPrice : 0);
   return Object.assign({}, source, {
@@ -342,7 +327,6 @@ module.exports = {
   FALLBACK_IMAGE,
   categoryIconUrl,
   decorateOrder,
-  fetchLeaderBuyer,
   imageUrl,
   moneyText,
   normalizeAddress,

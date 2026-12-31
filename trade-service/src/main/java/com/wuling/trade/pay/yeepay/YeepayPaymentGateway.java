@@ -85,6 +85,110 @@ public class YeepayPaymentGateway implements PaymentGateway {
         return "YEEPAY";
     }
 
+    @Override
+    public String fundMerchantNo() { return properties.getPlatformMerchantNo(); }
+
+    /** 查询/关闭使用原收款商户及交易下单请求号。 */
+    @Override
+    public PaymentQueryResult queryOrder(String orderNo) {
+        try {
+            JsonNode root = parse(apiClient.get("/rest/v1.0/trade/order/query", orderIdentity(orderNo)));
+            if (!YeepayErrorCodes.isSuccess(text(root,"code")) || !orderNo.equals(text(root,"orderId"))
+                    || !properties.getPlatformMerchantNo().equals(text(root,"merchantNo"))) return null;
+            String status=text(root,"status");
+            if (status==null) return null;
+            if ("CLOSE".equalsIgnoreCase(status)) status="CLOSED";
+            String money=text(root,"orderAmount");
+            Long cents=money==null?null:new java.math.BigDecimal(money).movePointRight(2).longValueExact();
+            String currency=text(root,"currencyCode");
+            return new PaymentQueryResult(status,text(root,"message"),text(root,"uniqueOrderNo"),cents,
+                    orderNo,currency==null||currency.isBlank()?"CNY":currency,text(root,"merchantNo"),
+                    text(root.path("payerInfo"),"appID"),text(root.path("payerInfo"),"userID"));
+        } catch (Exception e) {
+            log.warn("易宝交易查单未确认 orderNo={}",orderNo,e);
+            return null;
+        }
+    }
+
+    /**
+     * 储值本金归集前核对原延迟清算订单。
+     * 易宝服务商查询订单协议含 clearStatus、unSplitAmount、ypSettleAmount。
+     * 支付成功本身不足以释放储值本金；未清算、已退款或存在其他分账均待核查。
+     */
+    public Long queryStoredValueClearing(String orderNo, String transactionId, String merchantNo, long amount) {
+        if (orderNo == null || !orderNo.startsWith("CZ") || transactionId == null || transactionId.isBlank()
+                || merchantNo == null || !merchantNo.equals(properties.getPlatformMerchantNo()) || amount <= 0) return null;
+        try {
+            JsonNode root = parse(apiClient.get("/rest/v1.0/trade/order/query", orderIdentity(orderNo)));
+            if (!YeepayErrorCodes.isSuccess(text(root,"code")) || !orderNo.equals(text(root,"orderId"))
+                    || !merchantNo.equals(text(root,"merchantNo")) || !transactionId.equals(text(root,"uniqueOrderNo"))
+                    || !"SUCCESS".equals(text(root,"status")) || !"SUCCESS".equals(text(root,"clearStatus"))
+                    || !"DELAY_SETTLE".equals(text(root,"fundProcessType")) || !Long.valueOf(amount).equals(queryFen(root,"orderAmount"))) return null;
+            String currency = text(root,"currencyCode"), parent = text(root,"parentMerchantNo");
+            if ((currency != null && !currency.isBlank() && !"CNY".equals(currency))
+                    || (parent != null && !properties.getMerchantNo().equals(parent))) return null;
+            Long refunded = queryFen(root,"totalRefundAmount"), divided = queryFen(root,"totalDivideAmount");
+            if ((refunded != null && refunded != 0) || (divided != null && divided != 0)) return null;
+            Long settled = queryFen(root,"ypSettleAmount"), available = queryFen(root,"unSplitAmount");
+            if (settled == null || available == null || settled <= 0 || !settled.equals(available)) return null;
+            // 渠道可能扣除手续费后实际本金小于充值面额；只归集已核实剩余资金。
+            return Math.min(amount, available);
+        } catch (Exception e) {
+            log.warn("储值充值清算查单待核实 orderNo={}", orderNo);
+            return null;
+        }
+    }
+
+    /** 直接订单清算必须以原延迟清算支付的真实查单为证，允许此前已发生的部分分账。 */
+    public Long queryDirectOrderClearing(String orderNo,String transactionId,String merchantNo,long amount) {
+        if (orderNo==null || orderNo.isBlank() || orderNo.startsWith("CZ") || com.wuling.trade.pay.promotion.PromotionPaymentService.isOrder(orderNo)
+                || transactionId==null || transactionId.isBlank() || merchantNo==null || merchantNo.isBlank() || amount<=0L) return null;
+        try {
+            Map<String,String> params=orderIdentity(orderNo);
+            params.put("merchantNo",merchantNo);
+            JsonNode root=parse(apiClient.get("/rest/v1.0/trade/order/query",params));
+            if (!YeepayErrorCodes.isSuccess(text(root,"code")) || !orderNo.equals(text(root,"orderId"))
+                    || !merchantNo.equals(text(root,"merchantNo")) || !transactionId.equals(text(root,"uniqueOrderNo"))
+                    || !"SUCCESS".equals(text(root,"status")) || !"SUCCESS".equals(text(root,"clearStatus"))
+                    || !"DELAY_SETTLE".equals(text(root,"fundProcessType")) || !Long.valueOf(amount).equals(queryFen(root,"orderAmount"))) return null;
+            String currency=text(root,"currencyCode"),parent=text(root,"parentMerchantNo");
+            if (currency!=null && !currency.isBlank() && !"CNY".equals(currency)
+                    || parent!=null && !properties.getMerchantNo().equals(parent)) return null;
+            Long settled=queryFen(root,"ypSettleAmount"),available=queryFen(root,"unSplitAmount");
+            if (settled==null || available==null || settled<0 || available<0 || settled>amount || available>settled) return null;
+            return available;
+        } catch (Exception e) {
+            log.warn("直付订单清算查单待核实 orderNo={}",orderNo);
+            return null;
+        }
+    }
+
+    private Long queryFen(JsonNode root, String field) {
+        String value = text(root, field);
+        return value == null ? null : new java.math.BigDecimal(value).movePointRight(2).longValueExact();
+    }
+
+    @Override
+    public boolean closeOrder(String orderNo) {
+        try {
+            JsonNode root=parse(apiClient.post("/rest/v1.0/trade/order/close",orderIdentity(orderNo)));
+            if (!YeepayErrorCodes.isSuccess(text(root,"code")) || !orderNo.equals(text(root,"orderId"))) return false;
+            PaymentQueryResult query=queryOrder(orderNo);
+            return query!=null && "CLOSED".equalsIgnoreCase(query.tradeState());
+        } catch(Exception e) {
+            log.warn("易宝订单关闭未确认 orderNo={}",orderNo,e);
+            return false;
+        }
+    }
+
+    private Map<String,String> orderIdentity(String orderNo) {
+        Map<String,String> params=new HashMap<>();
+        params.put("parentMerchantNo",properties.getMerchantNo());
+        params.put("merchantNo",properties.getPlatformMerchantNo());
+        params.put("orderId",orderNo);
+        return params;
+    }
+
     /** 旧接口：仅返回 token，保留兼容（真实支付走 prepayForMiniApp）。 */
     @Override
     public String prepay(String orderNo, long amount) {
@@ -157,11 +261,12 @@ public class YeepayPaymentGateway implements PaymentGateway {
         params.put("orderId", orderNo);
         params.put("orderAmount", fenToYuan(amountFen));
         params.put("goodsName", "五零时光");
-        // 延迟分账：钱进待分账账户，等待 divide/apply
-        params.put("fundProcessType", "DELAY_SETTLE");
+        // 等级开通费独立归平台。商品订单才使用待分账资金。
+        boolean promotionPurchase=com.wuling.trade.pay.promotion.PromotionPaymentService.isOrder(orderNo);
+        params.put("fundProcessType", promotionPurchase?"REAL_TIME":"DELAY_SETTLE");
         params.put("notifyUrl", properties.notifyUrl("/api/v1/app/yeepay/notify/pay"));
         // 清算回调：清算成功后才能分账/退款
-        params.put("csUrl", properties.notifyUrl("/api/v1/app/yeepay/notify/clearing"));
+        if(!promotionPurchase) params.put("csUrl", properties.notifyUrl("/api/v1/app/yeepay/notify/clearing"));
         if (expireTime != null) {
             params.put("expiredTime", expireTime.format(FMT));
         }
@@ -286,6 +391,22 @@ public class YeepayPaymentGateway implements PaymentGateway {
 
     @Override
     public String queryRefund(String orderNo, String refundNo) {
+        return queryRefundStatus(orderNo,refundNo,null);
+    }
+
+    @Override
+    public String queryRefundVerifiedAmount(String orderNo,String refundNo,long expectedAmount) {
+        return queryRefundStatus(orderNo,refundNo,expectedAmount);
+    }
+
+    @Override
+    public String queryRefundVerifiedAmounts(String orderNo,String refundNo,long expectedAmount,long originalAmount) {
+        // 易宝退款查询可核对原商户、原交易订单、退款请求及退款金额。
+        if(expectedAmount<=0 || originalAmount<expectedAmount)return null;
+        return queryRefundStatus(orderNo,refundNo,expectedAmount);
+    }
+
+    private String queryRefundStatus(String orderNo,String refundNo,Long expectedAmount) {
         Map<String, String> params = new HashMap<>();
         params.put("parentMerchantNo", properties.getMerchantNo());
         params.put("merchantNo", properties.getPlatformMerchantNo());
@@ -294,6 +415,10 @@ public class YeepayPaymentGateway implements PaymentGateway {
         try {
             YopResponse response = apiClient.get("/rest/v1.0/trade/refund/query", params);
             JsonNode root = parse(response);
+            if (!YeepayErrorCodes.isSuccess(text(root,"code")) || !orderNo.equals(text(root,"orderId"))
+                    || !refundNo.equals(text(root,"refundRequestId"))) return null;
+            if(expectedAmount!=null && (!properties.getPlatformMerchantNo().equals(text(root,"merchantNo"))
+                    || text(root,"refundAmount")==null || new java.math.BigDecimal(text(root,"refundAmount")).movePointRight(2).longValueExact()!=expectedAmount)) return null;
             return text(root, "status");
         } catch (Exception e) {
             log.warn("查询易宝退款失败 orderNo={} refundNo={} err={}",

@@ -81,6 +81,8 @@ public class StoredValueService {
     private final CouponMapper couponMapper;
     private final AppUserMapper appUserMapper;
     private final StoredValueTxnMapper storedValueTxnMapper;
+    @Autowired
+    private StoredValueFundingService fundingService;
     private final ObjectMapper objectMapper = new ObjectMapper();
 
     @Autowired(required = false)
@@ -330,11 +332,18 @@ public class StoredValueService {
     @Transactional(rollbackFor = Exception.class)
     public StoredValueOrder markPaid(String orderNo, String transactionId,
                                      String payerOpenid, Long callbackAmount) {
-        StoredValueOrder order = requireByOrderNo(orderNo);
+        return markPaid(orderNo, transactionId, payerOpenid, callbackAmount, null, null);
+    }
 
-        if (PAY_PAID.equals(order.getPayStatus())) {
-            log.info("duplicate stored value callback ignored, orderNo={}", orderNo);
-            return order;
+    @Transactional(rollbackFor = Exception.class)
+    public StoredValueOrder markPaid(String orderNo, String transactionId,
+                                     String payerOpenid, Long callbackAmount, String channel, String merchantNo) {
+        StoredValueOrder order = orderMapper.selectOne(new LambdaQueryWrapper<StoredValueOrder>()
+                .eq(StoredValueOrder::getOrderNo,orderNo).last("for update"));
+        if(order==null)throw new BusinessException(ResultCode.NOT_FOUND,"储值订单不存在");
+        boolean real="WXPAY".equals(channel) || "YEEPAY".equals(channel);
+        if(real && (!StringUtils.hasText(transactionId) || !StringUtils.hasText(merchantNo) || callbackAmount==null || fundingService==null)){
+            throw new BusinessException(ResultCode.BAD_REQUEST,"储值充值原渠道资金凭证缺失");
         }
 
         if (callbackAmount != null && !order.getAmount().equals(callbackAmount)) {
@@ -344,7 +353,18 @@ public class StoredValueService {
             throw new BusinessException(ResultCode.BAD_REQUEST, "回调金额与订单金额不一致");
         }
 
-        // 原子闸门：仅当仍为 UNPAID 时才置 PAID，避免并发/重试重复入账
+        if (PAY_PAID.equals(order.getPayStatus())) {
+            if (!java.util.Objects.equals(order.getTransactionId(),transactionId) || real && !fundingService.matchesRecharge(
+                    order.getUserId(),orderNo,order.getAmount(),transactionId,channel,merchantNo)) {
+                throw new BusinessException(ResultCode.BAD_REQUEST, "储值订单原支付资金凭证不一致");
+            }
+            log.info("duplicate stored value callback ignored, orderNo={}", orderNo);
+            return order;
+        }
+
+        // 正常未付单和已取消但确有渠道成功支付事实的迟到回调，都使用同一原子入账闸门。
+        boolean verified = real
+                && StringUtils.hasText(transactionId) && order.getAmount().equals(callbackAmount);
         StoredValueOrder update = new StoredValueOrder();
         update.setId(order.getId());
         update.setPayStatus(PAY_PAID);
@@ -353,14 +373,24 @@ public class StoredValueService {
         int affected = orderMapper.update(update,
                 new LambdaQueryWrapper<StoredValueOrder>()
                         .eq(StoredValueOrder::getId, order.getId())
-                        .eq(StoredValueOrder::getPayStatus, PAY_UNPAID));
+                        .in(StoredValueOrder::getPayStatus, verified ? List.of(PAY_UNPAID, PAY_CANCELED) : List.of(PAY_UNPAID)));
         if (affected == 0) {
             log.info("stored value order already settled, skip orderNo={}", orderNo);
-            return requireByOrderNo(orderNo);
+            StoredValueOrder current = requireByOrderNo(orderNo);
+            if (!PAY_PAID.equals(current.getPayStatus()) || (StringUtils.hasText(current.getTransactionId())
+                    && !current.getTransactionId().equals(transactionId))) {
+                throw new BusinessException(ResultCode.BAD_REQUEST, "储值订单未确认入账，请核查原支付");
+            }
+            return current;
         }
 
         // 原子入账，避免「读-改-写」丢失更新
-        appUserMapper.addBalance(order.getUserId(), order.getAmount());
+        if (appUserMapper.addBalance(order.getUserId(), order.getAmount()) != 1) {
+            throw new IllegalStateException("储值充值账户入账失败");
+        }
+        if (fundingService != null) {
+            fundingService.recordRecharge(order.getUserId(), orderNo, order.getAmount(), transactionId, verified ? channel : null, merchantNo);
+        }
         StoredValueOrder paid = requireByOrderNo(orderNo);
         if (subscribeNotifier != null) {
             subscribeNotifier.notifyStoredValueRecharge(
@@ -407,7 +437,13 @@ public class StoredValueService {
      */
     @Transactional(rollbackFor = Exception.class, noRollbackFor = BusinessException.class)
     public void payWithBalance(Long userId, long amount, String bizNo) {
-        executeBalanceOperation(userId, amount, bizNo, StoredValueTxn.PAY,
+        payWithBalance(userId,amount,bizNo,1L);
+    }
+
+    @Transactional(rollbackFor=Exception.class,noRollbackFor=BusinessException.class)
+    public void payWithBalance(Long userId,long amount,String bizNo,long epoch) {
+        if(epoch<1)throw new BusinessException(ResultCode.BAD_REQUEST,"支付尝试版本无效");
+        executeBalanceOperation(userId, amount, bizNo, StoredValueTxn.PAY,epoch,
                 -amount, "储值余额不足，请先充值");
     }
 
@@ -416,11 +452,68 @@ public class StoredValueService {
      *
      * <p>不走微信或 Mock 网关；资金入账和 stored_value_txn 状态同事务。
      */
-    @Transactional(rollbackFor = Exception.class, noRollbackFor = BusinessException.class)
+    @Transactional(rollbackFor = Exception.class)
     public void refundToBalance(Long userId, long amount, String bizNo) {
-        executeBalanceOperation(userId, amount, bizNo, StoredValueTxn.REFUND,
+        if(bizNo!=null && bizNo.startsWith("COMP:")){
+            String outcome=compensatePayAttempt(userId,amount,"PAY:"+bizNo.substring(5),1L);
+            if(!"COMPENSATED".equals(outcome))throw new BusinessException(ResultCode.BAD_REQUEST,"原余额扣款不存在");
+            return;
+        }
+        executeBalanceOperation(userId, amount, bizNo, StoredValueTxn.REFUND,1L,
                 amount, "用户不存在，无法退回储值余额");
     }
+
+    /** 只允许当前版本真实扣款作为订单已付款的证据，回冲过的 PAY 审计记录仍保留。 */
+    @Transactional(rollbackFor=Exception.class)
+    public boolean confirmPayAttempt(Long userId,long amount,String bizNo,long epoch) {
+        if(!validPayAttempt(userId,amount,bizNo,epoch) || appUserMapper.lockBalanceUser(userId)==null)return false;
+        StoredValueTxn txn=storedValueTxnMapper.selectByBizNoForUpdate(bizNo);
+        return txn!=null && StoredValueTxn.PAY.equals(txn.getOperationType()) && StoredValueTxn.SUCCESS.equals(txn.getStatus())
+                && userId.equals(txn.getUserId()) && Long.valueOf(amount).equals(txn.getAmount()) && epochOf(txn)==epoch && !isFenced(txn);
+    }
+
+    /** 在营销本地同一事务内关闭原尝试；成功扣款则原号 COMP 幂等退款并封存其 PAY。 */
+    @Transactional(rollbackFor=Exception.class)
+    public String compensatePayAttempt(Long userId,long amount,String payBizNo,long epoch) {
+        if(!validPayAttempt(userId,amount,payBizNo,epoch) || appUserMapper.lockBalanceUser(userId)==null)
+            throw new BusinessException(ResultCode.BAD_REQUEST,"原余额支付补偿参数或用户无效");
+        StoredValueTxn pay=storedValueTxnMapper.selectByBizNoForUpdate(payBizNo);
+        if(pay==null){
+            StoredValueTxn tombstone=new StoredValueTxn();
+            tombstone.setBizNo(payBizNo); tombstone.setOrderNo(auditOrderNo(payBizNo)); tombstone.setUserId(userId);
+            tombstone.setOperationType(StoredValueTxn.PAY); tombstone.setAmount(amount); tombstone.setStatus(StoredValueTxn.FAILED);
+            tombstone.setIntentEpoch(epoch); tombstone.setPayFenced(1); tombstone.setResultMessage("未扣款尝试已关闭");
+            try{
+                if(storedValueTxnMapper.insert(tombstone)!=1)throw new IllegalStateException("余额支付栅栏登记失败");
+                return "NO_DEBIT";
+            }catch(DuplicateKeyException duplicate){
+                pay=storedValueTxnMapper.selectByBizNoForUpdate(payBizNo);
+                if(pay==null)throw new IllegalStateException("余额支付栅栏登记冲突",duplicate);
+            }
+        }
+        validateReplay(pay,userId,amount,StoredValueTxn.PAY,payBizNo);
+        if(epochOf(pay)>epoch)throw new BusinessException(ResultCode.BAD_REQUEST,"过期的余额支付补偿请求");
+        if(StoredValueTxn.FAILED.equals(pay.getStatus())){
+            if(!isFenced(pay) || epochOf(pay)!=epoch){
+                if(storedValueTxnMapper.fenceNoDebit(pay.getId(),epoch)!=1)throw new IllegalStateException("余额支付栅栏写入失败");
+            }
+            return "NO_DEBIT";
+        }
+        if(!StoredValueTxn.SUCCESS.equals(pay.getStatus()) || epochOf(pay)!=epoch)
+            throw new BusinessException(ResultCode.BAD_REQUEST,"余额支付原尝试状态待核证");
+        executeBalanceOperation(userId,amount,"COMP:"+payBizNo.substring(4),StoredValueTxn.REFUND,epoch,
+                amount,"用户不存在，无法补偿储值余额");
+        if(!isFenced(pay) && storedValueTxnMapper.fenceCompensated(pay.getId(),epoch)!=1)
+            throw new IllegalStateException("余额支付回冲栅栏写入失败");
+        return "COMPENSATED";
+    }
+
+    private boolean validPayAttempt(Long userId,long amount,String bizNo,long epoch){
+        return userId!=null && amount>0 && epoch>0 && bizNo!=null && bizNo.startsWith("PAY:") && bizNo.length()>4;
+    }
+
+    private static long epochOf(StoredValueTxn txn){return txn.getIntentEpoch()==null?1L:txn.getIntentEpoch();}
+    private static boolean isFenced(StoredValueTxn txn){return Integer.valueOf(1).equals(txn.getPayFenced());}
 
     /**
      * 查询业务号是否存在成功的扣款资金记录（悬挂单补偿前确认确实扣过款）。
@@ -435,6 +528,7 @@ public class StoredValueService {
                                          long amount,
                                          String bizNo,
                                          String operationType,
+                                         long epoch,
                                          long delta,
                                          String failureMessage) {
         if (userId == null) {
@@ -451,6 +545,9 @@ public class StoredValueService {
             throw new IllegalStateException("储值资金幂等 Mapper 未注入");
         }
 
+        // 所有同用户的资金行统一先锁余额主体，再锁幂等流水，避免补偿和正常退款的锁逆序。
+        appUserMapper.lockBalanceUser(userId);
+
         StoredValueTxn txn = new StoredValueTxn();
         txn.setBizNo(bizNo);
         txn.setUserId(userId);
@@ -458,6 +555,8 @@ public class StoredValueService {
         txn.setOperationType(operationType);
         txn.setAmount(amount);
         txn.setStatus(StoredValueTxn.PROCESSING);
+        txn.setIntentEpoch(epoch);
+        txn.setPayFenced(0);
         try {
             if (storedValueTxnMapper.insert(txn) != 1) {
                 throw new IllegalStateException("储值资金操作登记失败 bizNo=" + bizNo);
@@ -468,6 +567,11 @@ public class StoredValueService {
                 throw new IllegalStateException("储值资金操作登记冲突但记录不存在 bizNo=" + bizNo, duplicate);
             }
             validateReplay(txn, userId, amount, operationType, bizNo);
+            boolean pay=StoredValueTxn.PAY.equals(operationType);
+            if(pay && (epoch<epochOf(txn) || isFenced(txn) && epoch<=epochOf(txn)
+                    || StoredValueTxn.SUCCESS.equals(txn.getStatus()) && (isFenced(txn) || epoch!=epochOf(txn)))) {
+                throw new BusinessException(ResultCode.BAD_REQUEST,"该余额支付尝试已关闭或退回，请重新确认支付");
+            }
             if (StoredValueTxn.SUCCESS.equals(txn.getStatus())) {
                 log.info("储值资金操作重复成功请求直接返回 bizNo={} operation={}", bizNo, operationType);
                 return;
@@ -478,7 +582,14 @@ public class StoredValueService {
             if (!StoredValueTxn.FAILED.equals(txn.getStatus())) {
                 throw new IllegalStateException("储值资金操作状态非法 bizNo=" + bizNo + " status=" + txn.getStatus());
             }
-            if (storedValueTxnMapper.retryFailed(txn.getId()) != 1) {
+            int reopened;
+            if(pay && isFenced(txn)){
+                reopened=storedValueTxnMapper.reopenFencedPay(txn.getId(),epochOf(txn),epoch);
+            }else{
+                if(pay && epoch!=epochOf(txn))throw new BusinessException(ResultCode.BAD_REQUEST,"余额支付尝试版本未核证");
+                reopened=storedValueTxnMapper.retryFailed(txn.getId());
+            }
+            if (reopened != 1) {
                 throw new IllegalStateException("储值资金失败状态重试抢占失败 txnId=" + txn.getId());
             }
         }
@@ -491,6 +602,10 @@ public class StoredValueService {
             log.warn("储值资金操作失败 bizNo={} userId={} amount={} operation={}",
                     bizNo, userId, amount, operationType);
             throw new BusinessException(ResultCode.BAD_REQUEST, failureMessage);
+        }
+        if (fundingService != null) {
+            if (StoredValueTxn.PAY.equals(operationType)) fundingService.recordPay(txn);
+            else fundingService.recordRefund(txn);
         }
         if (storedValueTxnMapper.markSuccess(txn.getId()) != 1) {
             throw new IllegalStateException("储值资金成功状态写入失败 txnId=" + txn.getId());

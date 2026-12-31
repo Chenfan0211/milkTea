@@ -58,3 +58,24 @@ test('historical mall investor settlement is separated from the current three pa
     false
   );
 });
+
+test('mall promotion snapshot separates commission and regional reward without double counting legacy leader', () => {
+  const result = splitComposition({
+    orderType: 'MALL',
+    platformAmount: 3450,
+    supplierAmount: 4500,
+    leaderAmount: 2050,
+    promotionRuleVersion: 1,
+    promotionCommission: 2000,
+    promotionRegionReward: 50
+  });
+  assert.equal(result.isPromotion, true);
+  assert.deepEqual(
+    result.currentParties.map(party => party.key),
+    ['platform', 'supplier', 'promotion', 'region']
+  );
+  assert.equal(
+    result.currentParties.reduce((sum, party) => sum + party.amount, 0),
+    10000
+  );
+});

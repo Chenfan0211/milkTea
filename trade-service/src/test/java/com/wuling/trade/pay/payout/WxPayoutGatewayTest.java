@@ -13,6 +13,7 @@ import java.util.List;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
@@ -33,6 +34,7 @@ class WxPayoutGatewayTest {
 
     private WxPayoutGateway gateway() {
         properties.setAppId("wx-test-app");
+        properties.setMchId("merchant");
         properties.setPayoutNotifyUrl("https://api.example.com/api/v1/app/payout/notify");
         return new WxPayoutGateway(transferBatchService, properties);
     }
@@ -46,7 +48,7 @@ class WxPayoutGatewayTest {
 
         PayoutGateway.PayoutResult result = gateway()
                 .transfer("WD202609300001", 500L,
-                        PayoutGateway.PayeeRef.ofWx(1L, "openid-abc"), "五零时光提现");
+                        new PayoutGateway.PayeeRef(1L,"WXPAY","openid-abc","merchant",null), "五零时光提现");
 
         assertTrue(result.accepted());
         assertEquals("WX-BATCH-123", result.batchNo());
@@ -74,7 +76,7 @@ class WxPayoutGatewayTest {
     void transferRejectsAmountOverLimit() {
         // 2000 元 = 200000 分；超出即拒单，不发起 SDK 调用
         PayoutGateway.PayoutResult result = gateway()
-                .transfer("WD1", 200001L, PayoutGateway.PayeeRef.ofWx(1L, "openid-abc"), "五零时光提现");
+                .transfer("WD1", 200001L, new PayoutGateway.PayeeRef(1L,"WXPAY","openid-abc","merchant",null), "五零时光提现");
 
         assertFalse(result.accepted());
         assertTrue(result.failReason().contains("2000"));
@@ -86,7 +88,7 @@ class WxPayoutGatewayTest {
     @Test
     void transferRejectsMissingOpenid() {
         PayoutGateway.PayoutResult result = gateway()
-                .transfer("WD1", 100L, PayoutGateway.PayeeRef.ofWx(1L, null), "五零时光提现");
+                .transfer("WD1", 100L, new PayoutGateway.PayeeRef(1L,"WXPAY",null,"merchant",null), "五零时光提现");
 
         assertFalse(result.accepted());
         assertTrue(result.failReason().contains("openid"));
@@ -95,27 +97,38 @@ class WxPayoutGatewayTest {
     }
 
     @Test
-    void transferCatchesSdkException() {
+    void transferTreatsTimeoutAsUnknownOutcome() {
         when(transferBatchService.initiateBatchTransfer(any()))
                 .thenThrow(new RuntimeException("网络超时"));
 
         PayoutGateway.PayoutResult result = gateway()
-                .transfer("WD1", 100L, PayoutGateway.PayeeRef.ofWx(1L, "openid-abc"), "五零时光提现");
+                .transfer("WD1", 100L, new PayoutGateway.PayeeRef(1L,"WXPAY","openid-abc","merchant",null), "五零时光提现");
 
-        assertFalse(result.accepted());
+        assertTrue(result.accepted());
         assertTrue(result.failReason().contains("网络超时"));
     }
 
     @Test
     void queryReturnsDetailStatus() {
+        String secret="test-wx-payout-secret-over-32-characters";
         com.wechat.pay.java.service.transferbatch.model.TransferDetailEntity entity =
                 new com.wechat.pay.java.service.transferbatch.model.TransferDetailEntity();
         entity.setDetailStatus("SUCCESS");
+        entity.setOutDetailNo("WD1");
+        entity.setOutBatchNo("BWD1");
+        entity.setMchid("merchant");entity.setAppid("APP");entity.setOpenid("OPENID");
         when(transferBatchService.getTransferDetailByOutNo(any())).thenReturn(entity);
-
-        PayoutGateway.PayoutQueryResult result = gateway().query("WD1", null);
+        var gateway=gateway();
+        org.springframework.test.util.ReflectionTestUtils.setField(gateway,"payoutSecret",secret);
+        String fingerprint=com.wuling.common.security.PayoutCardFingerprint.ofOpenid("APP","OPENID",secret);
+        PayoutGateway.PayoutQueryResult result = gateway.query("WD1", "merchant",null,"APP",fingerprint);
 
         assertNotNull(result);
         assertEquals("SUCCESS", result.status());
+        entity.setOpenid("OTHER");
+        assertNull(gateway.query("WD1","merchant",null,"APP",fingerprint));
+        entity.setOpenid("OPENID");entity.setMchid("ANOTHER-MERCHANT");
+        assertNull(gateway.query("WD1","merchant",null,"APP",fingerprint));
+        assertNull(gateway.query("WD1","merchant"));
     }
 }

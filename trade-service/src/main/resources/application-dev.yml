@@ -56,4 +56,4 @@ app:
     channel: ${PAY_CHANNEL:mock}
     callback-secret: ${PAY_CALLBACK_SECRET:dev-only-pay-callback-secret-32bytes-min!}
     wxpay:
-      channel: ${PAY_CHANNEL:mock}
+      channel: ${WXPAY_CHANNEL:${PAY_CHANNEL:mock}}

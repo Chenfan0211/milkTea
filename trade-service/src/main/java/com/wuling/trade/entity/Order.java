@@ -29,6 +29,19 @@ public class Order {
     private Long leaderSubjectId;
     /** SELF / OTHER / PLATFORM. Null for historic orders. */
     private String leaderAttributionType;
+    private Long promotionOwnerUserId;
+    private Long promotionOwnerSubjectId;
+    private Long promotionRuleVersion;
+    private String promotionSnapshot;
+    private Boolean promotionFirstOrder;
+    private Long promotionCommission;
+    private Long promotionRegionReward;
+    private Long promotionSettlementPaid;
+    private Long promotionSettlementCost;
+    private Long promotionSettlementRefundMaxId;
+    /** 收货完成时冻结的通用入账净额及历史审计截止号。 */
+    private Long fundingSettlementPaid;
+    private Long fundingSettlementRefundMaxId;
     private String mealType;
     private LocalDateTime pickupTime;
     private String status;

@@ -49,22 +49,31 @@ public class BalancePayIntentService {
         intent.setUserId(userId);
         intent.setAmount(amount);
         intent.setStatus(BalancePayIntent.STATUS_PENDING);
+        intent.setAttemptEpoch(1L);
         try {
             intentMapper.insert(intent);
         } catch (DuplicateKeyException duplicate) {
             // 已确认未扣款时只重开原意图；真实回冲的 COMPENSATED 不得重开。
             BalancePayIntent existing = intentMapper.selectOne(new LambdaQueryWrapper<BalancePayIntent>()
                     .eq(BalancePayIntent::getOrderNo, orderNo)
-                    .last("limit 1"));
+                    .last("limit 1 for update"));
+            if (existing == null || !java.util.Objects.equals(existing.getUserId(),userId)
+                    || !java.util.Objects.equals(existing.getAmount(),amount))
+                throw new BusinessException(ResultCode.BAD_REQUEST,"原余额支付意图与当前用户或金额不一致");
             if (existing != null && BalancePayIntent.STATUS_NO_DEBIT.equals(existing.getStatus())
                     && java.util.Objects.equals(existing.getUserId(), userId)
                     && java.util.Objects.equals(existing.getAmount(), amount)) {
                 BalancePayIntent retry = new BalancePayIntent();
                 retry.setStatus(BalancePayIntent.STATUS_PENDING);
+                long previous=existing.getAttemptEpoch()==null?1L:existing.getAttemptEpoch();
+                long next=Math.addExact(previous,1L);
+                retry.setAttemptEpoch(next);
                 if (intentMapper.update(retry, new LambdaQueryWrapper<BalancePayIntent>()
                         .eq(BalancePayIntent::getId, existing.getId())
-                        .eq(BalancePayIntent::getStatus, BalancePayIntent.STATUS_NO_DEBIT)) == 1) {
+                        .eq(BalancePayIntent::getStatus, BalancePayIntent.STATUS_NO_DEBIT)
+                        .eq(BalancePayIntent::getAttemptEpoch,previous)) == 1) {
                     existing.setStatus(BalancePayIntent.STATUS_PENDING);
+                    existing.setAttemptEpoch(next);
                     return existing;
                 }
             }
@@ -93,10 +102,11 @@ public class BalancePayIntentService {
     public void markDone(String orderNo) {
         BalancePayIntent update = new BalancePayIntent();
         update.setStatus(BalancePayIntent.STATUS_DONE);
-        intentMapper.update(update,
+        if(intentMapper.update(update,
                 new LambdaQueryWrapper<BalancePayIntent>()
                         .eq(BalancePayIntent::getOrderNo, orderNo)
-                        .eq(BalancePayIntent::getStatus, BalancePayIntent.STATUS_PENDING));
+                        .eq(BalancePayIntent::getStatus, BalancePayIntent.STATUS_PENDING))!=1)
+            throw new IllegalStateException("余额支付意图未能与订单付款一起确认");
     }
 
     /**
@@ -113,6 +123,6 @@ public class BalancePayIntentService {
         BalancePayIntent update = new BalancePayIntent();
         update.setId(intent.getId());
         update.setStatus(BalancePayIntent.STATUS_COMPENSATED);
-        intentMapper.updateById(update);
+        intentMapper.update(update,new LambdaQueryWrapper<BalancePayIntent>().eq(BalancePayIntent::getId,intent.getId()).eq(BalancePayIntent::getStatus,BalancePayIntent.STATUS_PENDING));
     }
 }

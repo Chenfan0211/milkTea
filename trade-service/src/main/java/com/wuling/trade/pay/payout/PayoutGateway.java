@@ -18,8 +18,7 @@ package com.wuling.trade.pay.payout;
  * 收款方引用对象承载，新增通道时不必再改签名，也不会出现「把易宝的卡号
  * 当 openid 传给微信」这类串道事故。
  *
- * <p><b>fail-closed</b>：受理失败、查询失败一律返回失败信号，由调用方
- * 解冻金额，<b>绝不</b>静默置成功。
+ * <p>只有确认未受理时才解冻；提交结果未知时按处理中返回并通过查询确认。
  */
 public interface PayoutGateway {
 
@@ -30,8 +29,7 @@ public interface PayoutGateway {
      * 收款方引用。各通道只取自己认识的字段，其余忽略。
      *
      * @param subjectId        收款主体（biz_subject.id），用于易宝子商户映射与审计
-     * @param channel          期望的出款通道（MOCK / WXPAY / YEEPAY）；
-     *                         与当前生效通道不一致时由调用方拦截，防止跨池出款
+     * @param channel          申请时固化的出款通道（MOCK / WXPAY / YEEPAY）
      * @param wxOpenid         微信零钱收款人 openid（仅 WXPAY 使用，服务端查得）
      * @param yeepayMerchantNo 易宝子商户编号（仅 YEEPAY 使用）
      * @param settleCardId     易宝结算卡 ID（仅 YEEPAY 使用）
@@ -40,7 +38,9 @@ public interface PayoutGateway {
                     String channel,
                     String wxOpenid,
                     String yeepayMerchantNo,
-                    String settleCardId) {
+                    String settleCardId, String cardFingerprint, String accountName,String wxAppId,String yeepayParentMerchantNo) {
+        public PayeeRef(Long subjectId,String channel,String wxOpenid,String merchantNo,String cardId) { this(subjectId,channel,wxOpenid,merchantNo,cardId,null,null,null,null); }
+        public PayeeRef(Long subjectId,String channel,String wxOpenid,String merchantNo,String cardId,String fingerprint,String name) { this(subjectId,channel,wxOpenid,merchantNo,cardId,fingerprint,name,null,null); }
 
         /** 微信通道：只需 openid。 */
         public static PayeeRef ofWx(Long subjectId, String openid) {
@@ -86,12 +86,29 @@ public interface PayoutGateway {
      * @param yeepayMerchantNo 易宝子商户编号；易宝查询结算记录必需，微信通道忽略
      */
     PayoutQueryResult query(String outTradeNo, String yeepayMerchantNo);
+    default PayoutQueryResult query(String outTradeNo,String yeepayMerchantNo,String originalParentMerchantNo) {
+        return query(outTradeNo,yeepayMerchantNo);
+    }
+    default PayoutQueryResult query(String outTradeNo,String merchantNo,String originalParentMerchantNo,String wxAppId,String wxOpenidFingerprint) {
+        return query(outTradeNo,merchantNo,originalParentMerchantNo);
+    }
 
     /** 转账受理结果。 */
     record PayoutResult(boolean accepted, String batchNo, String failReason) {
     }
 
     /** 转账查询结果。 */
-    record PayoutQueryResult(String status, String failReason) {
+    default boolean verifyPayee(PayeeRef payee) { return false; }
+
+    default boolean supportsNewPayout() { return true; }
+
+    record PayoutQueryResult(String status, String failReason, Long amountFen,
+                             Long actualReceivedFen, Long feeFen, String providerSettlementNo) {
+        public PayoutQueryResult(String status, String failReason, Long amountFen) {
+            this(status, failReason, amountFen, null, null, null);
+        }
+        public PayoutQueryResult(String status, String failReason) {
+            this(status, failReason, null);
+        }
     }
 }

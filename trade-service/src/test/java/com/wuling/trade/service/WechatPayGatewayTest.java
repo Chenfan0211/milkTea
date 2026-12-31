@@ -66,6 +66,8 @@ class WechatPayGatewayTest {
         com.wechat.pay.java.service.refund.model.Refund wxRefund =
                 new com.wechat.pay.java.service.refund.model.Refund();
         wxRefund.setStatus(com.wechat.pay.java.service.refund.model.Status.SUCCESS);
+        wxRefund.setOutTradeNo("O202609260001");
+        wxRefund.setOutRefundNo("RF202609260001");
         when(refundService.queryByOutRefundNo(any(QueryByOutRefundNoRequest.class)))
                 .thenReturn(wxRefund);
 

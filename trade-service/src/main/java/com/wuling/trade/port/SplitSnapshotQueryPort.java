@@ -22,6 +22,7 @@ public interface SplitSnapshotQueryPort {
     class SplitSnapshotView {
         /** 快照号 */
         private String snapshotNo;
+        private Long fundingPaidAmount;
         /** 商品件数 */
         private Integer itemCount;
         /** 供应商成本合计 = Σ(成本单价 × 件数) */
@@ -48,10 +49,26 @@ public interface SplitSnapshotQueryPort {
         private Long netPlatform;
         private Long netSupplier;
         private Long netLeader;
+        private Long promotionCommission, promotionRegionReward, refundPromotionCommission, refundPromotionRegionReward,
+                netPromotionCommission, netPromotionRegionReward;
+        public Long getPromotionCommission(){return promotionCommission;}
+        public void setPromotionCommission(Long value){promotionCommission=value;}
+        public Long getPromotionRegionReward(){return promotionRegionReward;}
+        public void setPromotionRegionReward(Long value){promotionRegionReward=value;}
+        public Long getRefundPromotionCommission(){return refundPromotionCommission;}
+        public void setRefundPromotionCommission(Long value){refundPromotionCommission=value;}
+        public Long getRefundPromotionRegionReward(){return refundPromotionRegionReward;}
+        public void setRefundPromotionRegionReward(Long value){refundPromotionRegionReward=value;}
+        public Long getNetPromotionCommission(){return netPromotionCommission;}
+        public void setNetPromotionCommission(Long value){netPromotionCommission=value;}
+        public Long getNetPromotionRegionReward(){return netPromotionRegionReward;}
+        public void setNetPromotionRegionReward(Long value){netPromotionRegionReward=value;}
 
         public String getSnapshotNo() {
             return snapshotNo;
         }
+        public Long getFundingPaidAmount() {return fundingPaidAmount;}
+        public void setFundingPaidAmount(Long value) {fundingPaidAmount=value;}
 
         public void setSnapshotNo(String snapshotNo) {
             this.snapshotNo = snapshotNo;

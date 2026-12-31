@@ -56,6 +56,19 @@ import java.util.concurrent.ThreadLocalRandom;
  */
 @Service
 public class PaymentService {
+    private com.wuling.trade.pay.promotion.PromotionPaymentService promotionPayments;
+    private org.springframework.transaction.support.TransactionTemplate storedValueReservation;
+
+    @org.springframework.beans.factory.annotation.Autowired
+    void setPromotionPayments(com.wuling.trade.pay.promotion.PromotionPaymentService service) {
+        this.promotionPayments = service;
+    }
+
+    @Autowired
+    void setStoredValueTransactionManager(org.springframework.transaction.PlatformTransactionManager manager) {
+        storedValueReservation = new org.springframework.transaction.support.TransactionTemplate(manager);
+        storedValueReservation.setPropagationBehavior(org.springframework.transaction.TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+    }
 
     private static final Logger log = LoggerFactory.getLogger(PaymentService.class);
 
@@ -167,6 +180,7 @@ public class PaymentService {
         payment.setBizNo(orderNo);
         payment.setAmount(request.getAmount());
         payment.setChannel(gateway.channel());
+        recordFundMerchant(payment, gateway.fundMerchantNo());
         payment.setThirdStatus("PENDING");
         payment.setStandardStatus("PAYING");
         paymentMapper.insert(payment);
@@ -256,6 +270,7 @@ public class PaymentService {
         payment.setBizNo(orderNo);
         payment.setAmount(amountFen);
         payment.setChannel(channel);
+        recordFundMerchant(payment, gateway.fundMerchantNo());
         payment.setThirdStatus("PENDING");
         payment.setStandardStatus("PAYING");
         payment.setPrepayId(result.getPrepayId());
@@ -332,32 +347,47 @@ public class PaymentService {
     @Transactional(rollbackFor = Exception.class)
     public WxPayPrepayResult prepayStoredValue(String orderNo, long amountFen,
                                                String payerOpenid, String description) {
-        String channel = gatewayResolver.activeChannel();
-        WxPayPrepayResult result = gatewayResolver.active()
-                .prepayForMiniApp(orderNo, amountFen, payerOpenid, description);
+        // 先独立提交固定支付号与收款渠道；即使预支付请求超时，后续回调仍可核对原记录。
+        storedValueReservation.executeWithoutResult(status -> {
+            Payment previous = storedValuePayment(orderNo, true);
+            if (previous == null) {
+                Payment reserved = new Payment();
+                reserved.setPaymentNo("CZPAY-" + orderNo); reserved.setOrderNo(orderNo);
+                reserved.setBizType(Payment.BIZ_STORED_VALUE); reserved.setBizNo(orderNo);
+                reserved.setAmount(amountFen); reserved.setChannel(gatewayResolver.activeCollectChannel());
+                recordFundMerchant(reserved, gatewayResolver.forChannel(reserved.getChannel()).fundMerchantNo());
+                reserved.setThirdStatus("PENDING"); reserved.setStandardStatus("PAYING"); reserved.setPayerOpenid(payerOpenid);
+                paymentMapper.insert(reserved);
+            }
+        });
+        Payment payment = storedValuePayment(orderNo, true);
+        if (payment == null || !"PAYING".equals(payment.getStandardStatus()) || !Long.valueOf(amountFen).equals(payment.getAmount())
+                || !java.util.Objects.equals(payerOpenid, payment.getPayerOpenid())) {
+            throw new BusinessException(ResultCode.BAD_REQUEST, "原储值支付状态、金额或付款身份不一致");
+        }
+        String channel = payment.getChannel();
+        PaymentGateway gateway = gatewayResolver.forPayment(payment);
+        WxPayPrepayResult result = gateway.prepayForMiniApp(orderNo, amountFen, payerOpenid, description);
         if (result == null) {
             throw new BusinessException(ResultCode.BAD_REQUEST,
                     "当前支付通道不支持小程序支付: " + channel);
         }
 
-        Payment payment = new Payment();
-        payment.setPaymentNo(nextPaymentNo(orderNo));
-        // 储值「充值」本身不产生系统订单，故 orderId 为空；
-        // orderNo 也不再留空 —— 运营后台「支付记录」按订单号检索，
-        // 且需与「储值余额下单买商品」的订单退款对账，故写入储值单号（CZ…）。
-        // biz_no 存同一值，保持「业务单号」语义完整；三方流水号在回调成功时回填。
-        payment.setOrderId(null);
-        payment.setOrderNo(orderNo);
-        payment.setBizType(Payment.BIZ_STORED_VALUE);
-        payment.setBizNo(orderNo);
-        payment.setAmount(amountFen);
-        payment.setChannel(channel);
-        payment.setThirdStatus("PENDING");
-        payment.setStandardStatus("PAYING");
         payment.setPrepayId(result.getPrepayId());
-        payment.setPayerOpenid(payerOpenid);
-        paymentMapper.insert(payment);
+        recordFundMerchant(payment, gateway.fundMerchantNo());
+        paymentMapper.updateById(payment);
         return result;
+    }
+
+    public String storedValueCollectChannel(String orderNo) {
+        Payment previous = storedValuePayment(orderNo, false);
+        return previous == null ? gatewayResolver.activeCollectChannel() : previous.getChannel();
+    }
+
+    private Payment storedValuePayment(String orderNo, boolean lock) {
+        return paymentMapper.selectOne(new LambdaQueryWrapper<Payment>()
+                .eq(Payment::getBizType, Payment.BIZ_STORED_VALUE).eq(Payment::getOrderNo, orderNo)
+                .last("order by case when standard_status='PAID' then 0 else 1 end,id desc limit 1" + (lock ? " for update" : "")));
     }
 
     /**
@@ -410,6 +440,10 @@ public class PaymentService {
     @Transactional(rollbackFor = Exception.class)
     public OrderDTO routeWxPayCallback(WxPayTransaction transaction) {
         String orderNo = transaction.getOutTradeNo();
+        if (com.wuling.trade.pay.promotion.PromotionPaymentService.isOrder(orderNo)) {
+            promotionPayments.paid(orderNo, transaction.getTransactionId(), transaction.getTotalAmount(), "WXPAY",transaction.getMchId());
+            return null;
+        }
         if (isGiftCardOrder(orderNo)) {
             handleGiftCardCallback(transaction);
             return null;
@@ -579,22 +613,47 @@ public class PaymentService {
      * 宁可重复回调（marketing 侧条件更新兜底幂等），也不能丢单。
      */
     public void handleStoredValueCallback(WxPayTransaction transaction) {
-        String orderNo = transaction.getOutTradeNo();
+        if (!StringUtils.hasText(transaction.getTransactionId()) || transaction.getTotalAmount() == null
+                || (StringUtils.hasText(transaction.getTradeState()) && !WxPayStatusMapper.isSuccess(transaction.getTradeState()))
+                || (StringUtils.hasText(transaction.getCurrency()) && !"CNY".equals(transaction.getCurrency()))) {
+            throw new BusinessException(ResultCode.BAD_REQUEST, "储值支付成功事实缺失或币种不匹配");
+        }
+        settleStoredValue(transaction.getOutTradeNo(), transaction.getTransactionId(), transaction.getTotalAmount(),
+                transaction.getPayerOpenid(), "WXPAY", transaction.getMchId());
+    }
+
+    private void settleStoredValue(String orderNo, String transactionId, Long amount, String payerOpenid,
+                                   String channel, String merchantNo) {
         StoredValueOrderPort.StoredValueOrderView order =
                 storedValueOrderPort.findByOrderNo(orderNo);
         if (order == null) {
             // 查不到业务单仍抛异常：静默吞掉等于放弃一笔已收款的回调
             log.error("储值订单不存在，回调无法入账 orderNo={} 微信交易号={}",
-                    orderNo, transaction.getTransactionId());
+                    orderNo, transactionId);
             throw new BusinessException(ResultCode.BAD_REQUEST, "储值订单不存在: " + orderNo);
         }
-        if ("PAID".equalsIgnoreCase(order.getPayStatus())) {
-            log.info("duplicate stored value callback ignored, orderNo={} notifyId={}",
-                    orderNo, transaction.getNotifyId());
-            return;
+        if (!StringUtils.hasText(transactionId) || amount == null || amount <= 0 || !amount.equals(order.getAmount())
+                || !StringUtils.hasText(merchantNo)) {
+            throw new BusinessException(ResultCode.BAD_REQUEST, "储值支付金额、原商编或流水不一致");
         }
-        storedValueOrderPort.markPaid(orderNo, transaction.getTransactionId(),
-                null, transaction.getTotalAmount());
+        Payment payment = storedValuePayment(orderNo, true);
+        boolean insert = payment == null;
+        if (insert) {
+            payment = new Payment();
+            payment.setPaymentNo("CZPAY-" + orderNo);
+            payment.setOrderNo(orderNo); payment.setBizNo(orderNo);
+            payment.setBizType(Payment.BIZ_STORED_VALUE); payment.setChannel(channel); payment.setAmount(amount);
+        } else if (!channel.equalsIgnoreCase(payment.getChannel()) || !amount.equals(payment.getAmount())
+                || (StringUtils.hasText(payment.getTransactionId()) && !transactionId.equals(payment.getTransactionId()))) {
+            throw new BusinessException(ResultCode.BAD_REQUEST, "储值支付与原渠道记录不一致");
+        }
+        // 营销端保留来源凭证，在扣款事务中归属到原充值订单；重复通知也校验真实流水。
+        recordFundMerchant(payment, merchantNo);
+        storedValueOrderPort.markPaid(orderNo, transactionId, payerOpenid, amount, channel, merchantNo);
+        payment.setTransactionId(transactionId); payment.setStandardStatus("PAID"); payment.setThirdStatus("SUCCESS");
+        payment.setCallbackTime(LocalDateTime.now());
+        if (StringUtils.hasText(payerOpenid)) payment.setPayerOpenid(payerOpenid);
+        if (insert) paymentMapper.insert(payment); else paymentMapper.updateById(payment);
     }
 
     @Transactional(rollbackFor = Exception.class)
@@ -620,7 +679,7 @@ public class PaymentService {
             throw new BusinessException(ResultCode.BAD_REQUEST, "回调金额与订单金额不一致");
         }
 
-        return settlePaid(orderNo, transaction.getTransactionId(), "WXPAY");
+        return settlePaid(orderNo, transaction.getTransactionId(), "WXPAY", transaction.getMchId());
     }
 
     /**
@@ -646,7 +705,41 @@ public class PaymentService {
         if (!StringUtils.hasText(transactionId)) {
             throw new BusinessException(ResultCode.BAD_REQUEST, "回调缺少三方交易号");
         }
+        if (com.wuling.trade.pay.promotion.PromotionPaymentService.isOrder(orderNo)) {
+            promotionPayments.paidFromGateway(orderNo, transactionId, channelTag);
+            return null;
+        }
+        if (isStoredValueOrder(orderNo)) {
+            Payment previous = storedValuePayment(orderNo,true);
+            if(previous!=null && !channelTag.equalsIgnoreCase(previous.getChannel())) {
+                throw new BusinessException(ResultCode.BAD_REQUEST,"储值支付与原渠道记录不一致");
+            }
+            PaymentGateway gateway = previous==null?gatewayResolver.forChannel(channelTag):gatewayResolver.forPayment(previous);
+            PaymentGateway.PaymentQueryResult query = gateway.queryOrder(orderNo);
+            if (query == null || !"SUCCESS".equalsIgnoreCase(query.tradeState()) || !orderNo.equals(query.outTradeNo())
+                    || !transactionId.equals(query.transactionId()) || !"CNY".equals(query.currency())) {
+                throw new BusinessException(ResultCode.BAD_REQUEST, "储值渠道查单未确认支付成功");
+            }
+            settleStoredValue(orderNo, transactionId, query.totalAmount(), query.payerOpenid(), channelTag, query.mchId());
+            return null;
+        }
+        if ("YEEPAY".equalsIgnoreCase(channelTag)) {
+            Order order = orderService.lockForUpdate(orderNo);
+            Payment previous = findOrderPayment(orderNo);
+            PaymentGateway gateway = previous == null ? gatewayResolver.forChannel(channelTag) : gatewayResolver.forPayment(previous);
+            PaymentGateway.PaymentQueryResult result = gateway.queryOrder(orderNo);
+            if (result == null || !"SUCCESS".equalsIgnoreCase(result.tradeState()) || !orderNo.equals(result.outTradeNo())
+                    || !transactionId.equals(result.transactionId()) || !"CNY".equals(result.currency())
+                    || !order.getPaidAmount().equals(result.totalAmount()) || !StringUtils.hasText(result.mchId())) {
+                throw new BusinessException(ResultCode.BAD_REQUEST, "原订单查单未确认易宝支付金额或商户");
+            }
+            return settlePaid(orderNo, transactionId, channelTag, result.mchId());
+        }
         return settlePaid(orderNo, transactionId, channelTag);
+    }
+
+    public void promotionRefundResult(String orderNo,String refundNo,String channel) {
+        promotionPayments.refundResultFromGateway(orderNo,refundNo,channel);
     }
 
     /**
@@ -696,11 +789,11 @@ public class PaymentService {
 
         // 扣款前登记支付意图（REQUIRES_NEW 独立提交）：即便下面主事务回滚，
         // 意图记录仍在，补偿任务据此发现「已扣款但订单未支付」并回冲余额。
-        balancePayIntentService.register(orderNo, userId, amountFen);
+        var intent=balancePayIntentService.register(orderNo,userId,amountFen);
 
         // 稳定资金业务号：扣款 PAY:<orderNo>，保证幂等
         StoredValueBalancePort.DeductResult deduct =
-                storedValueBalancePort.deduct(userId, amountFen, "PAY:" + orderNo, order.getStoreSubjectId());
+                storedValueBalancePort.deductVersioned(userId, amountFen, "PAY:" + orderNo, order.getStoreSubjectId(),intent.getAttemptEpoch()==null?1L:intent.getAttemptEpoch());
         if (!deduct.success()) {
             // 余额不足等业务性失败：抛出让事务回滚，前端展示可读原因。
             // 意图仍为 PENDING，但既然没有扣到款，补偿任务判定为「无悬挂」即可
@@ -774,6 +867,10 @@ public class PaymentService {
      * 微信路径在调用前已校验交易号、状态、金额与币种。
      */
     private OrderDTO settlePaid(String orderNo, String transactionId, String channelTag) {
+        return settlePaid(orderNo, transactionId, channelTag, null);
+    }
+
+    private OrderDTO settlePaid(String orderNo, String transactionId, String channelTag, String merchantNo) {
         Order order = orderService.lockForUpdate(orderNo);
 
         boolean duplicate = isDuplicatePaymentCallback(order);
@@ -794,7 +891,7 @@ public class PaymentService {
             log.error("回调到达但订单状态不可支付，需人工核查 orderNo={} {}", orderNo, detail);
             alertChannel.send(AlertChannel.Level.CRITICAL,
                     "支付回调到达但订单已关闭", detail, orderNo);
-            syncOrderPayment(order, transactionId, channelTag, LocalDateTime.now());
+            syncOrderPayment(order, transactionId, channelTag, merchantNo, LocalDateTime.now());
             return orderService.toDTO(order, loadItems(order.getId()));
         }
 
@@ -805,7 +902,7 @@ public class PaymentService {
             mallStockService.deductForPaid(order);
         }
 
-        syncOrderPayment(order, transactionId, channelTag, now);
+        syncOrderPayment(order, transactionId, channelTag, merchantNo, now);
         if (!duplicate) publishOrderPaid(order, channelTag);
         log.info("order paid, orderNo={} channel={} pickupCode={}", orderNo, channelTag, order.getPickupCode());
         OrderDTO dto = orderService.toDTO(order, loadItems(order.getId()));
@@ -841,7 +938,15 @@ public class PaymentService {
         return gateway.prepayForMiniApp(orderNo, amountFen, payerOpenid, description, deadline);
     }
 
-    private void syncOrderPayment(Order order, String transactionId, String channel, LocalDateTime now) {
+    private static void recordFundMerchant(Payment payment, String merchantNo) {
+        if (!StringUtils.hasText(merchantNo)) return;
+        if (StringUtils.hasText(payment.getFundMerchantNo()) && !payment.getFundMerchantNo().equals(merchantNo)) {
+            throw new BusinessException(ResultCode.BAD_REQUEST, "收款商编与原支付记录不一致，请人工核查");
+        }
+        payment.setFundMerchantNo(merchantNo);
+    }
+
+    private void syncOrderPayment(Order order, String transactionId, String channel, String merchantNo, LocalDateTime now) {
         Payment payment = findOrderPayment(order.getOrderNo());
         boolean insert = payment == null;
         if (insert) {
@@ -852,6 +957,7 @@ public class PaymentService {
         } else if (!channel.equalsIgnoreCase(payment.getChannel())) {
             throw new BusinessException(ResultCode.BAD_REQUEST, "回调与原支付通道不一致，请人工核查");
         }
+        recordFundMerchant(payment, merchantNo);
         // 订单上的 payChannel 只在建单时写入，之后不跟随实际支付通道。
         // 退款按 payment.channel 回到原通道（RefundService#forPayment），
         // 若订单侧展示的通道与实际支付单不一致，后台/小程序会误导客服与用户，
@@ -879,8 +985,10 @@ public class PaymentService {
         if (Payment.BIZ_ORDER.equals(payment.getBizType()) || payment.getOrderId() != null) {
             // 与回调、取消保持同一锁顺序：先订单，再读最新支付记录，防旧查询回退 PAID。
             orderService.lockForUpdate(paymentOrderNo(payment));
-            payment = paymentMapper.selectById(paymentId);
         }
+        // MySQL 默认 RR 的普通 SELECT 仍可能读到回调提交前的快照；锁定读取得最新支付事实并串行查单回写。
+        payment = paymentMapper.selectByIdForUpdate(paymentId);
+        if (payment == null) throw new BusinessException(ResultCode.NOT_FOUND,"原支付单不存在");
         PaymentGateway.PaymentQueryResult result = gatewayResolver.forPayment(payment)
                 .queryOrder(paymentOrderNo(payment));
         if (result == null) return payment;
@@ -905,7 +1013,16 @@ public class PaymentService {
             transaction.setTradeState(result.tradeState()); transaction.setTotalAmount(result.totalAmount());
             transaction.setCurrency(result.currency()); transaction.setMchId(result.mchId());
             transaction.setAppId(result.appId()); transaction.setPayerOpenid(result.payerOpenid());
-            routeWxPayCallback(transaction);
+            if (Payment.BIZ_PROMOTION.equals(payment.getBizType())) {
+                promotionPayments.paid(orderNo,result.transactionId(),result.totalAmount(),payment.getChannel(),result.mchId());
+            } else if (Payment.BIZ_STORED_VALUE.equals(payment.getBizType())) {
+                settleStoredValue(orderNo, result.transactionId(), result.totalAmount(), result.payerOpenid(), payment.getChannel(), result.mchId());
+            } else if (Payment.BIZ_ORDER.equals(payment.getBizType()) || payment.getOrderId() != null) {
+                if (!orderService.lockForUpdate(orderNo).getPaidAmount().equals(result.totalAmount())) {
+                    throw new BusinessException(ResultCode.BAD_REQUEST, "查单金额与原订单不一致");
+                }
+                settlePaid(orderNo, result.transactionId(), payment.getChannel(), result.mchId());
+            } else routeWxPayCallback(transaction);
             return Payment.BIZ_ORDER.equals(payment.getBizType()) || payment.getOrderId() != null
                     ? findOrderPayment(orderNo) : paymentMapper.selectById(payment.getId());
         }

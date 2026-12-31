@@ -51,6 +51,20 @@ public interface StoredValueBalancePort {
 
     DeductResult deduct(Long userId, long amount, String bizNo, Long storeSubjectId);
 
+    /** 当前持久化尝试版本，迟到的旧版本不能再次扣款。 */
+    default DeductResult deductVersioned(Long userId,long amount,String bizNo,Long storeSubjectId,long epoch) {
+        throw new UnsupportedOperationException("储值扣款版本协议未实现");
+    }
+
+    /** 原子核证扣款并在营销端封存本次尝试；不得以查询不存在代替栅栏。 */
+    default String compensatePayAttempt(Long userId,long amount,String bizNo,long epoch) {
+        throw new UnsupportedOperationException("储值扣款补偿栅栏协议未实现");
+    }
+
+    default boolean confirmPayAttempt(Long userId,long amount,String bizNo,long epoch) {
+        throw new UnsupportedOperationException("储值扣款核证协议未实现");
+    }
+
     /**
      * 查询业务号是否存在成功的扣款资金记录（悬挂单补偿前确认确实扣过款）。
      *

@@ -54,7 +54,8 @@ public class WebConfig implements WebMvcConfigurer {
                         "/api/v1/app/deposit/**",
                         "/api/v1/app/workbench/**",
                         "/api/v1/app/roles/**",
-                        "/api/v1/app/leader/**"
+                        "/api/v1/app/leader/**",
+                        "/api/v1/app/promotion/**"
                 );
     }
 }

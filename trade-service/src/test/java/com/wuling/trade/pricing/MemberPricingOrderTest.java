@@ -126,6 +126,7 @@ class MemberPricingOrderTest {
 
     private StubMemberLevelPort memberPort;
     private List<Object> insertedOrders;
+    private List<Object> insertedItems;
     private OrderService orderService;
 
     @BeforeEach
@@ -136,7 +137,8 @@ class MemberPricingOrderTest {
         memberPort.discounts.put("Lv3", "6折");
         insertedOrders = new ArrayList<>();
         OrderMapper orderMapper = stubMapper(OrderMapper.class, insertedOrders, 1000L);
-        OrderItemMapper itemMapper = stubMapper(OrderItemMapper.class, new ArrayList<>(), 2000L);
+        insertedItems=new ArrayList<>();
+        OrderItemMapper itemMapper = stubMapper(OrderItemMapper.class, insertedItems, 2000L);
 
         // OutboxService 为下单必经依赖；测试只关心计价，mock 掉即可，
         // 避免真实连库（本地无数据源会导致下单链路抛异常）。
@@ -144,6 +146,22 @@ class MemberPricingOrderTest {
                 orderMapper, itemMapper, new StubProductPort(), orderNo -> null,
                 mock(CouponPort.class), mock(OutboxService.class),
                 new MemberPricingService(memberPort));
+    }
+
+    @Test
+    void storeOrderPersistsOriginalFinancialRuleAndItemOwnership() throws Exception {
+        var rules=mock(com.wuling.trade.port.MallRulePort.class);
+        org.mockito.Mockito.when(rules.snapshotForProduct(1L)).thenReturn(new com.wuling.common.mq.event.SplitRuleSnapshot(12L,10,20,30,100L,40));
+        orderService.setSplitRulePort(rules);
+        orderService.createOrder(request(null,null,2));
+        var order=(com.wuling.trade.entity.Order)insertedOrders.get(0);
+        var item=(com.wuling.trade.entity.OrderItem)insertedItems.get(0);
+        assertThat(order.getSplitRuleId()).isEqualTo(12L);
+        var rule=new com.fasterxml.jackson.databind.ObjectMapper().readValue(order.getSplitRuleSnapshot(),com.wuling.common.mq.event.SplitRuleSnapshot.class);
+        assertThat(rule.getInvestorRatioAfter()).isEqualTo(40);
+        assertThat(item.getSupplierSubjectId()).isEqualTo(201L);
+        assertThat(item.getCostPrice()).isZero();
+        assertThat(item.getPlatformCommission()).isZero();
     }
 
     private CreateOrderRequest request(String vipLevel, Long clientAmount, int quantity) {

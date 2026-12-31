@@ -4,6 +4,8 @@ defineOptions({
 });
 
 import AdminListPage from '@/views/_shared/AdminListPage.vue';
+import { NTabs, NTabPane } from 'naive-ui';
+import PromotionFinancePanel from './PromotionFinancePanel.vue';
 import type { AdminListConfig, SearchField, RowAction } from '@/views/_shared/types';
 import type { DataTableColumns } from 'naive-ui';
 import { useAdminStore } from '@/store/modules/admin';
@@ -92,7 +94,17 @@ const config: AdminListConfig = {
 </script>
 
 <template>
-  <AdminListPage :config="config" />
+  <div class="min-w-0">
+    <NTabs type="line" animated>
+      <NTabPane name="subjects" tab="经营方账户" display-directive="if"><AdminListPage :config="config" /></NTabPane>
+      <NTabPane name="promotionAccounts" tab="个人收益账户" display-directive="if">
+        <PromotionFinancePanel mode="accounts" />
+      </NTabPane>
+      <NTabPane name="dividends" tab="每日分红" display-directive="if">
+        <PromotionFinancePanel mode="dividends" />
+      </NTabPane>
+    </NTabs>
+  </div>
 </template>
 
 <style scoped></style>

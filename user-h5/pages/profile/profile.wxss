@@ -90,6 +90,10 @@
 }
 
 .user-card__name {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   color: var(--text-main);
   font-size: 38rpx;
   font-weight: 600;
@@ -98,7 +102,10 @@
 
 .user-card__badges {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
+  row-gap: 4rpx;
+  max-width: 100%;
   margin-top: 8rpx;
 }
 
@@ -122,9 +129,41 @@
   border-radius: 16rpx;
 }
 
+.user-card__promotion {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  align-items: center;
+  gap: 4rpx;
+  margin-left: 16rpx;
+}
+
 .user-card__code {
-  width: 78rpx;
-  height: 78rpx;
+  display: block;
+  width: 152rpx;
+  height: 152rpx;
+  border-radius: var(--radius-sm);
+}
+
+.user-card__code--placeholder {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8rpx;
+  background: var(--page-bg);
+  color: var(--text-secondary);
+  font-size: var(--font-caption);
+}
+
+.user-card__code-icon {
+  width: 40rpx;
+  height: 40rpx;
+}
+
+.user-card__promotion-label {
+  color: var(--text-secondary);
+  font-size: var(--font-caption);
 }
 
 /**
@@ -413,4 +452,47 @@
   font-weight: 600;
   background: var(--brand-green);
   border-radius: var(--radius-pill);
+}
+
+.promotion-entry {
+  padding: 20rpx;
+}
+.promotion-entry__head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+.promotion-entry__title {
+  display: block;
+  color: var(--text-main);
+  font-size: var(--font-md);
+  font-weight: 600;
+}
+.promotion-entry__label {
+  display: block;
+  color: var(--brand-green);
+  font-size: var(--font-sm);
+  margin-top: 8rpx;
+}
+.promotion-entry__icon {
+  width: 32rpx;
+  height: 32rpx;
+}
+.promotion-entry__actions {
+  display: flex;
+  justify-content: space-around;
+  margin-top: 16rpx;
+}
+.promotion-entry__actions > view {
+  display: flex;
+  align-items: center;
+  flex-direction: column;
+  gap: 8rpx;
+  padding: 8rpx;
+  font-size: var(--font-sm);
+  color: var(--text-main);
+}
+.promotion-entry__count {
+  color: var(--brand-green);
+  font-size: var(--font-caption);
 }

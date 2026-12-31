@@ -20,6 +20,8 @@ import com.wuling.trade.pricing.MemberPricingService;
 import com.wuling.trade.port.ProductQueryPort;
 import com.wuling.trade.port.SplitSnapshotQueryPort;
 import com.wuling.trade.port.CouponPort;
+import com.wuling.trade.port.MallRulePort;
+import com.wuling.common.mq.event.SplitRuleSnapshot;
 import com.wuling.trade.dto.CreateOrderRequest;
 import com.wuling.trade.dto.OrderDTO;
 import com.wuling.trade.entity.Order;
@@ -98,6 +100,10 @@ public class OrderService {
     private final MallAfterSaleMapper mallAfterSaleMapper;
 
     private ObjectProvider<PaymentService> paymentServiceProvider;
+    private MallRulePort splitRulePort;
+
+    @Autowired
+    public void setSplitRulePort(MallRulePort splitRulePort) { this.splitRulePort=splitRulePort; }
 
     /** 延迟取代理，避免 OrderService 与支付服务构造依赖成环。 */
     @Autowired
@@ -207,6 +213,7 @@ public class OrderService {
             requireProductInStore(product.getId(), request.getStoreSubjectId());
 
             int quantity = reqItem.getQuantity() == null ? 1 : reqItem.getQuantity();
+            if (quantity<=0) throw new BusinessException(ResultCode.BAD_REQUEST,"商品数量必须大于零");
             // 打折基准是「商品原价」而非 product.price：
             // product.price 本身就是「会员价基数」（seed 里 1390 分，前端显示 ¥13.9），
             // 再乘折扣会变成折上折。原价（original_price，1600 分 / ¥16）才是门市价。
@@ -234,6 +241,10 @@ public class OrderService {
             item.setImage(product.getImage());
             item.setUnitPrice(unitPrice);
             item.setOriginalPrice(originalPrice);
+            item.setSupplierSubjectId(product.getSupplierSubjectId());
+            item.setCostPrice(product.getCostPrice()==null?0L:product.getCostPrice());
+            item.setPlatformCommission(product.getPlatformCommission()==null?0L:product.getPlatformCommission());
+            if (item.getCostPrice()<0 || item.getPlatformCommission()<0) throw new BusinessException(ResultCode.BAD_REQUEST,"商品资金分账配置非法: "+product.getName());
             item.setQuantity(quantity);
             item.setSubTotal(unitPrice * quantity);
             items.add(item);
@@ -264,6 +275,13 @@ public class OrderService {
         order.setPointsUsed(0L);
         order.setPointsEarned(0L);
         order.setRemark(request.getRemark());
+        if (splitRulePort!=null && !productIds.isEmpty()) {
+            SplitRuleSnapshot saved=splitRulePort.snapshotForProduct(productIds.get(0));
+            if (saved==null || saved.getRuleId()==null) throw new BusinessException(ResultCode.BAD_REQUEST,"未配置有效分账规则，暂不可下单");
+            order.setSplitRuleId(saved.getRuleId());
+            try {order.setSplitRuleSnapshot(JSON.writeValueAsString(saved));}
+            catch (com.fasterxml.jackson.core.JsonProcessingException ex) {throw new IllegalStateException("原订单分账规则无法固化",ex);}
+        }
         orderMapper.insert(order);
 
         for (OrderItem item : items) {
@@ -533,6 +551,8 @@ public class OrderService {
         patch.setId(order.getId());
         patch.setStatus(STATUS_COMPLETED);
         patch.setCompleteTime(completeTime);
+        patch.setFundingSettlementPaid(order.getFundingSettlementPaid());
+        patch.setFundingSettlementRefundMaxId(order.getFundingSettlementRefundMaxId());
         orderMapper.updateById(patch);
         order.setStatus(STATUS_COMPLETED);
         order.setCompleteTime(completeTime);
@@ -799,6 +819,12 @@ public class OrderService {
         if (mall) {
             dto.setLeaderUserId(order.getLeaderUserId());
             dto.setLeaderSubjectId(order.getLeaderSubjectId());
+            dto.setPromotionOwnerUserId(order.getPromotionOwnerUserId());
+            dto.setPromotionOwnerSubjectId(order.getPromotionOwnerSubjectId());
+            dto.setPromotionRuleVersion(order.getPromotionRuleVersion());
+            dto.setPromotionFirstOrder(order.getPromotionFirstOrder());
+            dto.setPromotionCommission(order.getPromotionCommission());
+            dto.setPromotionRegionReward(order.getPromotionRegionReward());
             dto.setLeaderAttributionType(order.getLeaderAttributionType());
             if (byAdmin && order.getLeaderSubjectId() != null) {
                 dto.setLeaderName(productQueryPort.findSubjectName(order.getLeaderSubjectId()));
@@ -832,7 +858,7 @@ public class OrderService {
             }
             dtoItem.setSubTotal(item.getSubTotal());
             if (byAdmin) {
-                if (mall) {
+                if (mall || item.getCostPrice()!=null && item.getPlatformCommission()!=null) {
                     dtoItem.setCostPrice(item.getCostPrice());
                     dtoItem.setDistributionCommission(item.getDistributionCommission());
                     dtoItem.setPlatformCommission(item.getPlatformCommission());
@@ -871,6 +897,7 @@ public class OrderService {
         }
         OrderDTO.Split split = new OrderDTO.Split();
         split.setSnapshotNo(view.getSnapshotNo());
+        split.setFundingPaidAmount(view.getFundingPaidAmount());
         split.setItemCount(view.getItemCount());
         split.setCostTotal(view.getCostTotal());
         split.setStoreShare(view.getStoreShare());
@@ -886,6 +913,12 @@ public class OrderService {
         split.setNetPlatform(view.getNetPlatform());
         split.setNetSupplier(view.getNetSupplier());
         split.setNetLeader(view.getNetLeader());
+        split.setPromotionCommission(view.getPromotionCommission());
+        split.setPromotionRegionReward(view.getPromotionRegionReward());
+        split.setRefundPromotionCommission(view.getRefundPromotionCommission());
+        split.setRefundPromotionRegionReward(view.getRefundPromotionRegionReward());
+        split.setNetPromotionCommission(view.getNetPromotionCommission());
+        split.setNetPromotionRegionReward(view.getNetPromotionRegionReward());
         split.setBase(view.getBase());
         return split;
     }

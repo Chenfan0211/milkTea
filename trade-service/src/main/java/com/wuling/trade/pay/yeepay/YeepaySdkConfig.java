@@ -118,6 +118,10 @@ public class YeepaySdkConfig {
         }
 
         private YopClient build() {
+            String yopPublicKey = properties.getYopPublicKey();
+            if (properties.isSandbox() && (yopPublicKey == null || yopPublicKey.isBlank())) {
+                throw new IllegalStateException("易宝沙箱平台公钥未配置，禁止初始化沙箱客户端");
+            }
             String appKey = properties.getAppKey();
             String privateKeyText = properties.getPrivateKey();
             if (appKey == null || appKey.isBlank()) {
@@ -159,7 +163,6 @@ public class YeepaySdkConfig {
             //
             // 注意：必须用 Registery 全局注册（见下），
             // Sm2Enhancer 内部走静态查找，builder 的 withYopSdkConfigProvider 不生效。
-            String yopPublicKey = properties.getYopPublicKey();
             if (yopPublicKey == null || yopPublicKey.isBlank()) {
                 log.warn("易宝平台公钥未配置，SDK 将尝试远程下载证书。"
                         + "若出现 KeepAsRawStringDeserializer 异常，请在运营后台补填「易宝平台公钥」。");
@@ -201,9 +204,13 @@ public class YeepaySdkConfig {
 
                 com.yeepay.yop.sdk.config.YopSdkConfig sdkConfig =
                         new com.yeepay.yop.sdk.config.YopSdkConfig();
-                sdkConfig.setServerRoot(properties.isSandbox()
-                        ? "https://sandbox.yeepay.com/yop-center"
-                        : "https://openapi.yeepay.com/yop-center");
+                sdkConfig.setServerRoot(properties.serverRoot());
+                if (properties.isSandbox()) {
+                    sdkConfig.setSandboxServerRoot(properties.serverRoot());
+                    sdkConfig.setPreferredServerRoots(List.of(properties.serverRoot()));
+                    sdkConfig.setYosServerRoot(properties.serverRoot());
+                    sdkConfig.setPreferredYosServerRoots(List.of(properties.serverRoot()));
+                }
                 sdkConfig.setYopPublicKey(
                         new com.yeepay.yop.sdk.config.provider.file.YopCertConfig[]{ certConfig });
 
@@ -229,9 +236,7 @@ public class YeepaySdkConfig {
                         .registerProvider(provider);
                 log.info("易宝平台公钥已注入 SDK（storeType=STRING certType={}）", certType);
             } catch (Exception e) {
-                // 注入失败不应阻断启动：降级到 SDK 默认行为（远程下载），
-                // 让真正的错误在首次调用时以业务错误形式暴露。
-                log.error("易宝平台公钥注入失败，将回退到 SDK 默认的证书下载：{}", e.getMessage());
+                throw new IllegalStateException("易宝平台公钥注入失败，禁止发起渠道请求", e);
             }
         }
 

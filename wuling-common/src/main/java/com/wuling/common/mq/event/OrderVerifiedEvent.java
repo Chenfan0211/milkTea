@@ -41,6 +41,10 @@ public class OrderVerifiedEvent implements Serializable {
     private Boolean mallOrder;
     /** 订单用户归属团长主体 ID（商城订单；无团长时为空） */
     private Long leaderSubjectId;
+    /** 新版商城归属快照；旧事件为空。 */
+    private MallPromotionSnapshot promotionSnapshot;
+    private Boolean promotionFirstOrder;
+    private String promotionCompletedDate;
     /** 下单时不可变分账规则参数；商城订单优先使用。 */
     private SplitRuleSnapshot splitRuleSnapshot;
     /** 平台佣金（分） */
@@ -240,6 +244,13 @@ public class OrderVerifiedEvent implements Serializable {
     public void setLeaderSubjectId(Long leaderSubjectId) {
         this.leaderSubjectId = leaderSubjectId;
     }
+
+    public MallPromotionSnapshot getPromotionSnapshot() { return promotionSnapshot; }
+    public void setPromotionSnapshot(MallPromotionSnapshot value) { promotionSnapshot = value; }
+    public Boolean getPromotionFirstOrder() { return promotionFirstOrder; }
+    public void setPromotionFirstOrder(Boolean value) { promotionFirstOrder = value; }
+    public String getPromotionCompletedDate() { return promotionCompletedDate; }
+    public void setPromotionCompletedDate(String value) { promotionCompletedDate = value; }
 
     public List<Line> getLines() {
         return lines;

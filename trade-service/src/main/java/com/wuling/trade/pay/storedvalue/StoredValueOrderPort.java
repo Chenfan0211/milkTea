@@ -77,4 +77,10 @@ public interface StoredValueOrderPort {
      * @param callbackAmount 回调金额（分），用于服务端二次比对
      */
     void markPaid(String orderNo, String transactionId, String payerOpenid, Long callbackAmount);
+
+    /** 已验签或主动查单的真实来源。旧接口来源未知，不能用于渠道资金归集。 */
+    default void markPaid(String orderNo, String transactionId, String payerOpenid, Long callbackAmount,
+                          String channel, String merchantNo) {
+        markPaid(orderNo, transactionId, payerOpenid, callbackAmount);
+    }
 }

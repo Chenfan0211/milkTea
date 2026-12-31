@@ -138,6 +138,11 @@ class LeaderAttributionTest {
         jdbc.execute("insert into biz_subject values (40,'Platform','PLATFORM','active',0,null),(50,'Supplier','SUPPLIER','active',0,null)");
         jdbc.execute("insert into orders values (4,'MO1','MALL',1000)");
         jdbc.execute("insert into split_snapshot values (5,'MO1','S1',2,500,0,0,0,400,100,300,100,0)");
+        jdbc.execute("alter table split_snapshot add promotion_rule_version bigint");
+        jdbc.execute("alter table split_snapshot add promotion_commission bigint");
+        jdbc.execute("alter table split_snapshot add promotion_region_reward bigint");
+        jdbc.execute("alter table split_snapshot add promotion_paid_amount bigint");
+        jdbc.execute("alter table split_snapshot add funding_paid_amount bigint");
     }
 
     @Test

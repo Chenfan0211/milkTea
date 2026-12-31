@@ -50,18 +50,6 @@ Page({
     return mall
       .validateItems(items)
       .then(validated => {
-        if (!validated.some(item => !item.selected && item.distributionCommission > 0)) return validated;
-        return mall
-          .fetchLeaderBuyer()
-          .then(leaderBuyer =>
-            validated.map(item =>
-              !item.selected && !leaderBuyer
-                ? Object.assign({}, item, { salePriceFen: item.salePriceFen + item.distributionCommission })
-                : item
-            )
-          );
-      })
-      .then(validated => {
         if (!isCurrent()) return [];
         latestItems = mallCart.write(validated, userId);
         this.applyItems(latestItems);

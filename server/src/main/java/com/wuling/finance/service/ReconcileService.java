@@ -54,6 +54,12 @@ public class ReconcileService {
     private final ReconcileIssueMapper reconcileIssueMapper;
     /** 第 9 期：告警通道（当前为日志通道，可插拔） */
     private final AlertChannel alertChannel;
+    private FundingReconcileService fundingReconcile;
+
+    @org.springframework.beans.factory.annotation.Autowired
+    public void setFundingReconcile(FundingReconcileService fundingReconcile) {
+        this.fundingReconcile = fundingReconcile;
+    }
 
     public ReconcileService(JdbcTemplate jdbcTemplate,
                             SplitSnapshotMapper splitSnapshotMapper,
@@ -77,6 +83,7 @@ public class ReconcileService {
         found += checkMissingSplit();
         found += checkMissingReverse();
         found += checkSplitAmountMismatch();
+        if (fundingReconcile != null) found += fundingReconcile.scan();
         if (found > 0) {
             log.error("对账发现 {} 处资金不一致，请立即核查 reconcile_issue 表", found);
             // 第 9 期：通过告警通道通知（CRITICAL 级别，需立即人工介入）
@@ -124,7 +131,7 @@ public class ReconcileService {
     private int checkMissingReverse() {
         String sql = "select distinct o.order_no, o.paid_amount from orders o "
                 + "join settlement_record r on r.order_id = o.id and r.deleted = 0 "
-                + "where o.deleted = 0 and o.status = 'CANCELED' and o.refund_status = 'REFUNDED' and r.status = 'PENDING' "
+                + "where o.deleted = 0 and o.status in ('CANCELED','REFUNDED') and o.refund_status = 'REFUNDED' and r.status in ('PENDING','SETTLEABLE','SETTLED','FROZEN') and (r.amount<>0 or r.status='PENDING') "
                 + "limit 500";
         List<Map<String, Object>> rows = jdbcTemplate.queryForList(sql);
 
@@ -133,7 +140,7 @@ public class ReconcileService {
             String orderNo = (String) row.get("order_no");
             long paid = toLong(row.get("paid_amount"));
             if (recordOnce(ReconcileIssue.TYPE_MISSING_REVERSE, orderNo,
-                    "PENDING", "CANCELED", paid)) {
+                    "退款后仍有未关闭结算", "CANCELED", paid)) {
                 count++;
             }
         }
@@ -147,12 +154,12 @@ public class ReconcileService {
      * 对账是独立复核，能发现写入后数据被改动等异常。
      */
     private int checkSplitAmountMismatch() {
-        String sql = "select s.order_no, s.snapshot_no, o.paid_amount, "
+        String sql = "select s.order_no, s.snapshot_no, coalesce(s.funding_paid_amount,s.promotion_paid_amount,o.paid_amount) as paid_amount, "
                 + "(s.platform_amount + s.store_amount + s.channel_amount + s.investor_amount "
-                + "+ s.supplier_amount + s.leader_amount) as parts "
+                + "+ s.supplier_amount + s.leader_amount + coalesce(s.promotion_commission,0) + coalesce(s.promotion_region_reward,0)) as parts "
                 + "from split_snapshot s join orders o on o.id = s.order_id "
                 + "where s.deleted = 0 and o.deleted = 0 "
-                + "having parts <> o.paid_amount "
+                + "having parts <> paid_amount "
                 + "limit 500";
         List<Map<String, Object>> rows = jdbcTemplate.queryForList(sql);
 
@@ -219,13 +226,50 @@ public class ReconcileService {
                 .orderByDesc(ReconcileIssue::getId));
     }
 
+    @Transactional(rollbackFor = Exception.class)
+    public void requestRecheck(Long id,String reason,Long operatorId) {
+        if (reason==null || reason.isBlank() || reason.length()>255 || operatorId==null) {
+            throw new com.wuling.common.exception.BusinessException(com.wuling.common.api.ResultCode.BAD_REQUEST,"核查原因及操作人必须有效");
+        }
+        jdbcTemplate.queryForList("select id from reconcile_issue where id=? and deleted=0 for update",id);
+        ReconcileIssue issue=reconcileIssueMapper.selectById(id);
+        if (issue==null || !ReconcileIssue.STATUS_OPEN.equals(issue.getStatus()) || fundingReconcile==null || !fundingReconcile.requestRecheck(issue.getFundingKey())) {
+            throw new com.wuling.common.exception.BusinessException(com.wuling.common.api.ResultCode.BAD_REQUEST,"当前异常没有可重新查询的原渠道请求");
+        }
+        jdbcTemplate.update("insert into fund_reconcile_action(issue_id,operator_id,action,previous_status,new_status,reason) values(?,?,?,?,?,?)",id,operatorId,"RECHECK","OPEN","OPEN",reason);
+    }
+
     /** 处理异常（人工确认后调用） */
     @Transactional(rollbackFor = Exception.class)
     public ReconcileIssue resolve(Long id, String status) {
+        return resolve(id,status,null,null,null);
+    }
+
+    @Transactional(rollbackFor = Exception.class)
+    public ReconcileIssue resolve(Long id, String status, String proofNo, String reason, Long operatorId) {
+        if (!List.of(ReconcileIssue.STATUS_RESOLVED, ReconcileIssue.STATUS_IGNORED).contains(status)) {
+            throw new com.wuling.common.exception.BusinessException(com.wuling.common.api.ResultCode.BAD_REQUEST,"异常处理状态非法");
+        }
+        jdbcTemplate.queryForList("select id from reconcile_issue where id=? and deleted=0 for update",id);
         ReconcileIssue issue = reconcileIssueMapper.selectById(id);
         if (issue == null) {
             throw new com.wuling.common.exception.BusinessException(
                     com.wuling.common.api.ResultCode.NOT_FOUND, "对账异常不存在");
+        }
+        if (issue.getFundingKey() != null) {
+            if (fundingReconcile == null || operatorId == null || proofNo == null || proofNo.isBlank() || proofNo.length()>128
+                    || reason == null || reason.isBlank() || reason.length()>255
+                    || !ReconcileIssue.STATUS_RESOLVED.equals(status) || fundingReconcile.outstanding(issue.getFundingKey())) {
+                throw new com.wuling.common.exception.BusinessException(com.wuling.common.api.ResultCode.BAD_REQUEST,"资金异常仍待核证，须有实际处理凭证、原因及操作人");
+            }
+        }
+        if (!ReconcileIssue.STATUS_OPEN.equals(issue.getStatus())) return issue;
+        if (operatorId != null) {
+            if (reason == null || reason.isBlank() || reason.length()>255) {
+                throw new com.wuling.common.exception.BusinessException(com.wuling.common.api.ResultCode.BAD_REQUEST,"请填写有效处理原因");
+            }
+            jdbcTemplate.update("insert into fund_reconcile_action(issue_id,operator_id,action,previous_status,new_status,proof_no,reason) values(?,?,?,?,?,?,?)",
+                    id,operatorId,"RESOLVE",issue.getStatus(),status,proofNo,reason);
         }
         issue.setStatus(status);
         reconcileIssueMapper.updateById(issue);

@@ -13,10 +13,13 @@ import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
+import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.util.ArrayList;
-import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * 退款归集明细的构造。
@@ -90,98 +93,213 @@ public class DivideRefundService {
      */
     public List<Map<String, Object>> buildDivideBackDetail(Long orderId, long refundAmountFen,
                                                            Integer refundRatio) {
-        if (!yeepayEnabled || orderId == null) {
-            return null;
-        }
+        return buildDivideBackDetail(orderId, refundAmountFen, refundRatio, null, null, null);
+    }
+
+    /**
+     * 新商城退款提供本次各主体精确冲正额和平台冲正额（允许平台净额增加）。
+     * 仅在旧订单未传精确份额时按退款比例计算。
+     */
+    public List<Map<String, Object>> buildDivideBackDetail(Long orderId, long refundAmountFen,
+                                                           Integer refundRatio, Map<Long, Long> subjectRefundAmounts,
+                                                           Long platformRefundAmount, String refundNo) {
+        return buildDivideBackDetail(orderId,refundAmountFen,refundRatio,subjectRefundAmounts,platformRefundAmount,refundNo,null);
+    }
+
+    public List<Map<String, Object>> buildDivideBackDetail(Long orderId,long refundAmountFen,Integer refundRatio,
+                                                           Map<Long,Long> subjectRefundAmounts,Long platformRefundAmount,
+                                                           String refundNo,String originalMerchantNo) {
+        if (!yeepayEnabled || orderId == null || refundAmountFen <= 0L) throw new IllegalStateException("易宝退款原交易或通道待核证");
         List<SettlementRecord> records = settlementRecordMapper.selectList(
                 new LambdaQueryWrapper<SettlementRecord>()
-                        .eq(SettlementRecord::getOrderId, orderId));
+                        .eq(SettlementRecord::getOrderId, orderId)
+                        .orderByAsc(SettlementRecord::getId));
         if (records.isEmpty()) {
+            if (originalMerchantNo==null || originalMerchantNo.isBlank()) throw new IllegalStateException("退款原出资商编未核证");
             return null;
         }
-
-        // 总份额用于按比例分摊本次退款
-        long totalAmount = records.stream()
-                .mapToLong(r -> nz(r.getAmount()) - nz(r.getRefundedAmount()))
-                .sum();
-        if (totalAmount <= 0L || refundAmountFen <= 0L) {
-            return null;
+        String orderNo = records.get(0).getOrderNo();
+        List<String> issues = new ArrayList<>();
+        long[] shortfall = {0L};
+        Set<String> originalMerchants=new java.util.HashSet<>();
+        if (originalMerchantNo!=null && !originalMerchantNo.isBlank()) originalMerchants.add(originalMerchantNo);
+        for (SettlementRecord record:records) {
+            if (record.getDivideMerchantNo()!=null && !record.getDivideMerchantNo().isBlank()) originalMerchants.add(record.getDivideMerchantNo());
         }
-        int ratio = refundRatio != null
-                ? Math.max(0, Math.min(10000, refundRatio))
-                : (int) Math.round(refundAmountFen * 10000.0 / totalAmount);
+        if (originalMerchants.size()!=1) return unverified(orderNo,refundNo,refundAmountFen,"原支付商编与结算原商编缺失或冲突");
+        String payer=originalMerchants.iterator().next();
+        // 即使本次份额未涉及处理中接收方，整个订单的待分账资金也可能已被该请求扣减，须先确认原请求。
+        if (records.stream().anyMatch(r -> SettlementRecord.DIVIDE_PROCESSING.equals(r.getDivideStatus())
+                || "REVIEW".equals(r.getDivideStatus())
+                || r.getFundChannel()!=null && !r.getFundChannel().isBlank() && !SettlementRecord.CHANNEL_YEEPAY.equals(r.getFundChannel()))) {
+            return unverified(orderNo,refundNo,refundAmountFen,"订单分账仍待核证或渠道不一致");
+        }
+        List<RecordShare> shares = subjectRefundAmounts == null
+                ? legacyShares(records, refundAmountFen, refundRatio)
+                : exactShares(records, refundAmountFen, subjectRefundAmounts, platformRefundAmount, issues, shortfall);
 
-        List<Map<String, Object>> detail = new ArrayList<>();
+        // trade/refund 的归集与退款是一笔请求，不把超过本次退款的收回额塞进该请求。
+        // 高成本商品退款可能需要额外增加平台份额；超额部分记录待追偿/独立资金调整。
+        long total = shares.stream().mapToLong(RecordShare::amount).sum();
+        if (total<refundAmountFen) return unverified(orderNo,refundNo,refundAmountFen-total,"退款本金未被真实原结算净额覆盖");
+        if (total > refundAmountFen) {
+            shortfall[0] += total - refundAmountFen;
+            issues.add("精确冲正总额超过本次渠道退款额，超额部分待单独处理");
+            shares = distribute(shares, refundAmountFen);
+        }
+
+        Map<ReceiverDetail, Long> collections = new LinkedHashMap<>();
         boolean hasUndivided = false;
-        long collectTotal = 0L;
-
-        for (SettlementRecord record : records) {
-            long remaining = nz(record.getAmount()) - nz(record.getRefundedAmount());
-            if (remaining <= 0L) {
+        boolean hasExternalDivide = records.stream().anyMatch(r->SettlementRecord.DIVIDE_SUCCESS.equals(r.getDivideStatus()));
+        for (RecordShare share : shares) {
+            SettlementRecord record = share.record();
+            long amount = share.amount();
+            if (amount <= 0L) continue;
+            String status = record.getDivideStatus();
+            if (!SettlementRecord.DIVIDE_SUCCESS.equals(status)) {
+                hasUndivided = true;
                 continue;
             }
-            long share = ratio >= 10000
-                    ? remaining
-                    : Math.round(remaining * ratio / 10000.0);
-            if (share <= 0L) {
-                continue;
-            }
-
-            boolean divided = SettlementRecord.DIVIDE_SUCCESS.equals(record.getDivideStatus());
+            hasExternalDivide = true;
             String detailNo = record.getYeepayDivideDetailNo();
-            if (divided && detailNo != null && !detailNo.isBlank()) {
-                // 已分账：传明细号归集（注意：不能带 divBackAccountType）
-                String merchantNo = receiverMerchantNo(record.getSubjectId());
-                if (merchantNo == null) {
-                    log.warn("归集明细缺少接收方商编 recordId={} subjectId={}",
-                            record.getId(), record.getSubjectId());
-                    continue;
-                }
-                Map<String, Object> item = new HashMap<>();
-                item.put("ledgerNo", merchantNo);
-                item.put("amount", fenToYuan(share));
-                item.put("divideDetailNo", detailNo);
-                detail.add(item);
-                collectTotal += share;
-            } else if (divided) {
-                // 已分账但缺明细号：无法归集，只能平台垫付
-                log.error("已分账记录缺少 divideDetailNo，无法归集，需平台垫付 "
-                        + "recordId={} subjectId={} orderId={} amount={}",
-                        record.getId(), record.getSubjectId(), orderId, share);
-                recordCollectFailure(orderId, record, share, "缺少分账明细单号");
-            } else {
-                // 未分账 / 待清算 / 待入驻：钱还在待分账账户
+            String merchantNo = record.getDivideReceiverNo();
+            if (detailNo == null || detailNo.isBlank() || merchantNo == null || merchantNo.isBlank()
+                    || !payer.equals(record.getDivideMerchantNo()) || record.getDividedAmount()==null || record.getDividedAmount()<=0L) {
+                return unverified(orderNo,refundNo,amount,"缺少原接收方、原出资商编或实际已分账金额和明细 recordId="+record.getId());
+            }
+            // 历史部分分账且曾退款，先前退款究竟从哪个账户归还无法仅凭本地净额推断。
+            long refunded=Math.max(0L,nz(record.getRefundedAmount()));
+            if (refunded>0L && record.getDividedAmount()<Math.addExact(remaining(record),refunded)) {
+                return unverified(orderNo,refundNo,amount,"历史部分分账及退款的实际归集余额待核证 recordId="+record.getId());
+            }
+            long collectable = Math.min(amount,record.getDividedAmount());
+            if (collectable > 0L) {
+                collections.merge(new ReceiverDetail(merchantNo, detailNo), collectable, Math::addExact);
+            }
+            if (collectable < amount) {
                 hasUndivided = true;
             }
         }
 
-        if (hasUndivided) {
-            // 收单商户明细：只带 ledgerNo + divBackAccountType，不带金额（最多一条）
-            //
-            // ledgerNo 为空时绝不能下发：易宝会返回「参数校验失败」这类
-            // 无从下手的报错，而根因其实是我们后台没配平台商商编。
-            // 这里直接跳过该条明细——钱仍在待分账账户，退款会从平台账户出，
-            // 属于可接受的降级（平台垫付后靠对账追偿），且日志已明确告警。
-            String platformLedgerNo = platformMerchantNoOrDefault();
-            if (platformLedgerNo == null) {
-                log.error("平台商商编未配置，跳过「未分账部分」的归集明细 orderId={}。"
-                        + "退款将从平台账户出款，请尽快在后台补齐易宝平台商商编。", orderId);
-            } else {
-                Map<String, Object> item = new HashMap<>();
-                item.put("ledgerNo", platformLedgerNo);
-                item.put("divBackAccountType", BACK_ACCOUNT_DIVIDE);
-                detail.add(item);
+        List<Map<String, Object>> detail = new ArrayList<>();
+        for (Map.Entry<ReceiverDetail, Long> collection : collections.entrySet()) {
+            ReceiverDetail receiver = collection.getKey();
+            var matchedRecords=records.stream().filter(r->receiver.detailNo().equals(r.getYeepayDivideDetailNo())
+                    && receiver.merchantNo().equals(r.getDivideReceiverNo()) && SettlementRecord.DIVIDE_SUCCESS.equals(r.getDivideStatus())).toList();
+            if (matchedRecords.size()>1) {
+                String request=matchedRecords.get(0).getDivideRequestId();
+                if (request==null || request.length()!=35 || !request.startsWith("DV2") || matchedRecords.stream().anyMatch(r->!request.equals(r.getDivideRequestId())
+                        || r.getDivideRequestedAmount()==null || !r.getDivideRequestedAmount().equals(r.getDividedAmount()))) {
+                    return unverified(orderNo,refundNo,collection.getValue(),"原分账明细号重复且未核证为合并份额");
+                }
+            }
+            long original=matchedRecords.stream().mapToLong(r->nz(r.getDividedAmount())).sum();
+            long net=matchedRecords.stream().mapToLong(this::remaining).sum();
+            if (collection.getValue()>Math.min(original,net)) return unverified(orderNo,refundNo,collection.getValue(),"归集超出原明细或当前净额度");
+            detail.add(Map.of("ledgerNo", receiver.merchantNo(),
+                    "amount", fenToYuan(collection.getValue()), "divideDetailNo", receiver.detailNo()));
+        }
+        if (hasUndivided && hasExternalDivide) {
+            // 完全未分账的新单可直接从待分账账户退；混合场景最多传一条无金额的收单商户明细。
+            detail.add(Map.of("ledgerNo", payer, "divBackAccountType", BACK_ACCOUNT_DIVIDE));
+        }
+        if (shortfall[0] > 0L) {
+            recordPlanningIssue(orderNo, refundNo, issues, shortfall[0]);
+        }
+        log.info("构造退款归集明细 orderId={} 归集明细数={} 含未分账={} 待核实={}分",
+                orderId, collections.size(), hasUndivided, shortfall[0]);
+        return detail.isEmpty() ? null : detail;
+    }
+
+    private record RecordShare(SettlementRecord record, long amount) { }
+    private record ReceiverDetail(String merchantNo, String detailNo) { }
+
+    private List<Map<String,Object>> unverified(String orderNo,String refundNo,long amount,String reason) {
+        recordPlanningIssue(orderNo,refundNo,List.of(reason),amount);
+        throw new IllegalStateException(reason);
+    }
+
+    /** 历史订单保留比例结算，amount 本身已扣减 refundedAmount，不能重复减。 */
+    private List<RecordShare> legacyShares(List<SettlementRecord> records, long refundFen, Integer ratio) {
+        long total = records.stream().mapToLong(this::remaining).sum();
+        if (total <= 0L) return List.of();
+        List<RecordShare> result = new ArrayList<>();
+        for (SettlementRecord record : records) {
+            long remaining = remaining(record);
+            if (remaining > 0L) result.add(new RecordShare(record, remaining));
+        }
+        return distribute(result, Math.min(refundFen,total));
+    }
+
+    private List<RecordShare> exactShares(List<SettlementRecord> records, long refundAmountFen,
+                                          Map<Long, Long> subjectAmounts, Long platformAmount,
+                                          List<String> issues, long[] shortfall) {
+        Map<Long, Long> targets = new LinkedHashMap<>(subjectAmounts);
+        Long platformId = subjectQueryPort.findFirstByType("PLATFORM");
+        if (platformAmount == null && platformId != null && !targets.containsKey(platformId)) {
+            platformAmount = refundAmountFen - targets.values().stream().mapToLong(this::nz).sum();
+        }
+        if (platformAmount != null && platformId != null) {
+            Long old = targets.put(platformId, platformAmount);
+            if (old != null && !old.equals(platformAmount)) throw new IllegalArgumentException("平台退款份额重复且不一致");
+        } else if (platformAmount != null && platformAmount > 0L) {
+            shortfall[0] += platformAmount;
+            issues.add("平台主体缺失");
+        }
+        Map<Long, List<RecordShare>> available = new LinkedHashMap<>();
+        for (SettlementRecord record : records) {
+            if (record.getSubjectId() != null && remaining(record) > 0L) {
+                available.computeIfAbsent(record.getSubjectId(), key -> new ArrayList<>())
+                        .add(new RecordShare(record, remaining(record)));
             }
         }
-
-        if (detail.isEmpty()) {
-            // 全部记录都已分账且都缺明细号 → 不传参数，让退款从平台账户出
-            log.warn("订单无可归集明细，退款将走平台账户垫付 orderId={}", orderId);
-            return null;
+        List<RecordShare> result = new ArrayList<>();
+        for (Map.Entry<Long, Long> target : targets.entrySet()) {
+            if (target.getKey() == null || target.getValue() == null) throw new IllegalArgumentException("精确退款主体或金额缺失");
+            long amount = target.getValue();
+            if (amount < 0L && !target.getKey().equals(platformId)) throw new IllegalArgumentException("经营方退款份额不能为负");
+            if (amount <= 0L) continue;
+            List<RecordShare> rows = available.getOrDefault(target.getKey(), List.of());
+            long total = rows.stream().mapToLong(RecordShare::amount).sum();
+            if (amount > total) {
+                shortfall[0] += amount - total;
+                issues.add("精确退款超主体结算净余额 subjectId=" + target.getKey());
+            }
+            result.addAll(distribute(rows, Math.min(amount, total)));
         }
-        log.info("构造退款归集明细 orderId={} 归集明细数={} 归集金额={}分 含未分账={}",
-                orderId, detail.size() - (hasUndivided ? 1 : 0), collectTotal, hasUndivided);
-        return detail;
+        return result;
+    }
+
+    /** 按同一主体各记录仍可冲正的份额分摊，最后一条吸收尾差，保证每条均不超出上限。 */
+    private List<RecordShare> distribute(List<RecordShare> capacities, long requested) {
+        long remainingCapacity = capacities.stream().mapToLong(RecordShare::amount).sum();
+        long remainingTarget = Math.min(requested, remainingCapacity);
+        List<RecordShare> result = new ArrayList<>();
+        for (RecordShare row : capacities) {
+            if (remainingTarget <= 0L) break;
+            long amount = BigInteger.valueOf(remainingTarget).multiply(BigInteger.valueOf(row.amount()))
+                    .divide(BigInteger.valueOf(remainingCapacity)).longValueExact();
+            if (amount > 0L) result.add(new RecordShare(row.record(), amount));
+            remainingTarget -= amount;
+            remainingCapacity -= row.amount();
+        }
+        return result;
+    }
+
+    private long remaining(SettlementRecord record) {
+        return "CANCELED".equals(record.getStatus()) ? 0L : Math.max(0L, nz(record.getAmount()));
+    }
+
+    private void recordPlanningIssue(String orderNo, String refundNo, List<String> issues, long shortfall) {
+        log.warn("构造退款归集参数存在未覆盖资金 orderNo={} refundNo={} amount={} reason={}",
+                orderNo, refundNo, shortfall, issues);
+        if (reconcileService == null) return;
+        try {
+            reconcileService.recordOnce(ReconcileIssue.TYPE_DIVIDE_BACK_FAILED, orderNo, refundNo,
+                    "归集参数未覆盖=" + shortfall + "分", String.join("；", issues) + "（需核实实际退款及追偿结果）", shortfall);
+        } catch (Exception e) {
+            log.warn("归集参数异常入池失败 orderNo={} refundNo={}", orderNo, refundNo);
+        }
     }
 
     /**
@@ -210,24 +328,6 @@ public class DivideRefundService {
         } catch (Exception e) {
             log.error("归集失败写入对账池也失败 orderNo={} refundNo={} err={}",
                     orderNo, refundNo, e.getMessage());
-        }
-    }
-
-    /** 单条记录归集失败（缺明细号等）。 */
-    private void recordCollectFailure(Long orderId, SettlementRecord record,
-                                      long amountFen, String reason) {
-        if (reconcileService == null) {
-            return;
-        }
-        try {
-            reconcileService.recordOnce(
-                    ReconcileIssue.TYPE_DIVIDE_BACK_FAILED,
-                    record.getOrderNo(), null,
-                    "记录=" + record.getId() + " subject=" + record.getSubjectId(),
-                    reason + "（平台已垫付，需向经营者追偿）",
-                    amountFen);
-        } catch (Exception e) {
-            log.warn("归集失败入池异常 orderId={} err={}", orderId, e.getMessage());
         }
     }
 
@@ -272,7 +372,7 @@ public class DivideRefundService {
 
     /** 分 → 元（两位小数字符串，易宝要求）。 */
     private String fenToYuan(long fen) {
-        return String.format("%.2f", fen / 100.0);
+        return BigDecimal.valueOf(fen, 2).toPlainString();
     }
 
     private long nz(Long v) {

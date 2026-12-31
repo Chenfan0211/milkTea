@@ -35,6 +35,15 @@ public class InternalSplitRuleController {
                 .last("limit 1")));
     }
 
+    /** 普通门店订单使用与 LedgerService 一致的商品优先、全局兜底规则。 */
+    @GetMapping("/product/{productId}")
+    public Map<String,Object> product(@PathVariable Long productId) {
+        SplitRule rule=splitRuleMapper.selectOne(new LambdaQueryWrapper<SplitRule>()
+                .eq(SplitRule::getScope,"PRODUCT").eq(SplitRule::getProductId,productId)
+                .eq(SplitRule::getStatus,"enabled").orderByAsc(SplitRule::getId).last("limit 1"));
+        return rule==null?current():view(rule);
+    }
+
     private Map<String, Object> view(SplitRule rule) {
         if (rule == null || !"enabled".equalsIgnoreCase(rule.getStatus())) {
             return Map.of("found", false);

@@ -2,7 +2,7 @@ const api = require('../../../utils/api');
 const auth = require('../../../utils/auth');
 const loginGuard = require('../../../utils/login-guard');
 const mallCart = require('../../../utils/mall-cart');
-const mallLeaderShare = require('../../../utils/mall-leader-share');
+const promotionShare = require('../../../utils/promotion-share');
 const { requestOrderPayment } = require('../../../utils/order-payment');
 const { requestMallShippingSubscribe } = require('../../../utils/subscribe-message');
 const mall = require('../../utils/mall');
@@ -49,7 +49,7 @@ Page({
     }
     this.initialized = true;
     this.setData({ loading: true, needLogin: false, error: '' });
-    Promise.all([mallLeaderShare.confirmPending().then(() => this.loadCheckoutItems()), this.loadAddresses()])
+    Promise.all([promotionShare.confirmPending().then(() => this.loadCheckoutItems()), this.loadAddresses()])
       .then(() => this.setData({ loading: false }))
       .catch(error => {
         this.setData({
@@ -121,7 +121,7 @@ Page({
       items: displayItems,
       count: displayItems.reduce((sum, item) => sum + item.quantity, 0),
       amountText: mall.moneyText(Number(quote && quote.payableAmount) || 0),
-      // 非团长应付价含分销服务费，商品列表展示的是不含佣金的售价；
+      // 最终成交价包含服务端的折扣权益；
       // 这里显式展示差额，避免用户误以为结账时被加价。
       commissionText: commissionAmount > 0 ? mall.moneyText(commissionAmount) : '',
       hasCommission: commissionAmount > 0
@@ -234,10 +234,10 @@ Page({
     wx.showLoading({ title: '正在下单', mask: true });
     let createdOrder = null;
     let settlementItems = [];
-    return mallLeaderShare
+    return promotionShare
       .confirmPending()
       .then(() => this.validateCurrentItems())
-      .then(items => mallLeaderShare.confirmPending().then(() => items))
+      .then(items => promotionShare.confirmPending().then(() => items))
       .then(items => {
         if (paymentUserId !== auth.getUserId()) throw new Error('登录账号已变化，请重新结算');
         settlementItems = items;

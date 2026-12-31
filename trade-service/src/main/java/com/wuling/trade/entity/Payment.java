@@ -30,6 +30,7 @@ public class Payment {
 
     /** 业务类型：礼品卡购买 */
     public static final String BIZ_GIFT_CARD = "GIFT_CARD";
+    public static final String BIZ_PROMOTION = "PROMOTION";
 
     @TableId(type = IdType.AUTO)
     private Long id;
@@ -44,6 +45,8 @@ public class Payment {
     private String bizNo;
     private Long amount;
     private String channel;
+    /** 实际收款商编。历史未知记录保留空值，禁止用当前配置回填。 */
+    private String fundMerchantNo;
     private String thirdStatus;
     private String standardStatus;
     private String transactionId;

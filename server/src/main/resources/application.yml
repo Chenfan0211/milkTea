@@ -43,6 +43,9 @@ mybatis-plus:
       logic-not-delete-value: 0
 
 app:
+  yeepay:
+    # 签约确认的单笔余额分账外扣费用上限（分）；-1 未确认，禁止新 PAY，保留原单查询和退回。
+    balance-divide-max-fee-fen: ${YEEPAY_BALANCE_DIVIDE_MAX_FEE_FEN:-1}
   # 事务内事件 outbox 扫描发布器（储值/优惠券/分账/冲正等最终一致事件）
   outbox:
     enabled: ${OUTBOX_ENABLED:true}
@@ -120,6 +123,8 @@ app:
     # channel 留空时一个易宝 Bean 都不装配，不发起任何请求，线上零影响
     yeepay:
       channel: ${YEEPAY_CHANNEL:}
+      balance-divide-enabled: ${YEEPAY_BALANCE_DIVIDE_ENABLED:false}
+      amount-settlement-enabled: ${YEEPAY_AMOUNT_SETTLEMENT_ENABLED:false}
       app-key: ${YEEPAY_APP_KEY:}
       merchant-no: ${YEEPAY_MERCHANT_NO:}
       platform-merchant-no: ${YEEPAY_PLATFORM_MERCHANT_NO:}

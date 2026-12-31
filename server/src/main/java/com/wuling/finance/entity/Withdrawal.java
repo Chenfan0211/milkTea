@@ -20,6 +20,8 @@ public class Withdrawal {
     private String roleType;
     private Long amount;
     private Long fee;
+    private Long actualReceivedAmount;
+    private String providerSettlementNo;
     private String status;
     private LocalDateTime applyTime;
     private LocalDateTime reviewTime;

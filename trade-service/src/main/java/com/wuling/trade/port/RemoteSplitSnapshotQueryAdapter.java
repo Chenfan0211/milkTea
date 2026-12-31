@@ -45,6 +45,7 @@ public class RemoteSplitSnapshotQueryAdapter implements SplitSnapshotQueryPort {
             }
             SplitSnapshotView view = new SplitSnapshotView();
             view.setSnapshotNo(String.valueOf(body.get("snapshotNo")));
+            view.setFundingPaidAmount(asLong(body.get("fundingPaidAmount")));
             view.setItemCount(asInt(body.get("itemCount")));
             view.setCostTotal(asLong(body.get("costTotal")));
             view.setStoreShare(asLong(body.get("storeShare")));
@@ -60,6 +61,12 @@ public class RemoteSplitSnapshotQueryAdapter implements SplitSnapshotQueryPort {
             view.setNetPlatform(asLong(body.get("netPlatform")));
             view.setNetSupplier(asLong(body.get("netSupplier")));
             view.setNetLeader(asLong(body.get("netLeader")));
+            view.setPromotionCommission(asLong(body.get("promotionCommission")));
+            view.setPromotionRegionReward(asLong(body.get("promotionRegionReward")));
+            view.setRefundPromotionCommission(asLong(body.get("refundPromotionCommission")));
+            view.setRefundPromotionRegionReward(asLong(body.get("refundPromotionRegionReward")));
+            view.setNetPromotionCommission(asLong(body.get("netPromotionCommission")));
+            view.setNetPromotionRegionReward(asLong(body.get("netPromotionRegionReward")));
             view.setBase(asLong(body.get("base")));
             return view;
         } catch (Exception e) {

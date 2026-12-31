@@ -1,5 +1,7 @@
 package com.wuling.trade.port;
 
+import com.wuling.common.mq.event.MallPromotionSnapshot;
+
 /**
  * 团长身份与归属查询（trade 商城下单定价用）。
  *
@@ -16,6 +18,9 @@ package com.wuling.trade.port;
  * </ul>
  */
 public interface MallLeaderPort {
+
+    /** 新商城统一归属；旧测试或适配器可返回 null 以保留历史入口。 */
+    default MallPromotionSnapshot resolvePromotion(Long userId) { return null; }
 
     /** 团长解析结果 */
     record LeaderInfo(boolean leader, Long leaderUserId, Long leaderSubjectId) {

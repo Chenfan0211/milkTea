@@ -58,27 +58,27 @@ class YeepayRefundNotifyTest {
     }
 
     @Test
-    @DisplayName("退款成功通知：推进退款单为成功")
+    @DisplayName("退款成功通知：按原订单和退款号查证")
     void refundSuccessAdvancesToSuccess() throws Exception {
         JsonNode root = json("""
-                {"refundRequestId":"RF20261127001","status":"SUCCESS","uniqueRefundNo":"U001"}
+                {"orderId":"O1","refundRequestId":"RF20261127001","status":"SUCCESS","uniqueRefundNo":"U001"}
                 """);
 
         notifyService.handleRefundNotify(root, root.toString());
 
-        verify(refundService).onRefundResult(eq("RF20261127001"), eq(true), eq(null));
+        verify(refundService).reconcileRefundNotification("O1","RF20261127001","YEEPAY");
     }
 
     @Test
-    @DisplayName("退款失败通知：带上失败原因推进为失败")
+    @DisplayName("退款失败通知：原号查证后才能推进")
     void refundFailedCarriesReason() throws Exception {
         JsonNode root = json("""
-                {"refundRequestId":"RF20261127002","status":"FAILED","failReason":"余额不足"}
+                {"orderId":"O2","refundRequestId":"RF20261127002","status":"FAILED","failReason":"余额不足"}
                 """);
 
         notifyService.handleRefundNotify(root, root.toString());
 
-        verify(refundService).onRefundResult(eq("RF20261127002"), eq(false), contains("余额不足"));
+        verify(refundService).reconcileRefundNotification("O2","RF20261127002","YEEPAY");
     }
 
     @Test
@@ -91,7 +91,7 @@ class YeepayRefundNotifyTest {
         notifyService.handleRefundNotify(root, root.toString());
 
         // 关键：PROCESSING 不是终态，任何推进都是错的
-        verify(refundService, never()).onRefundResult(anyString(), anyBoolean(), any());
+        verify(refundService, never()).reconcileRefundNotification(anyString(),anyString(),anyString());
     }
 
     @Test
@@ -103,11 +103,11 @@ class YeepayRefundNotifyTest {
 
         notifyService.handleRefundNotify(root, root.toString());
 
-        verify(refundService, never()).onRefundResult(anyString(), anyBoolean(), any());
+        verify(refundService, never()).reconcileRefundNotification(anyString(),anyString(),anyString());
     }
 
     @Test
-    @DisplayName("ABNORMAL / CLOSED 视为失败终态")
+    @DisplayName("ABNORMAL / CLOSED 通知都须原号查证，不直接覆盖终态")
     void abnormalAndClosedAreFailure() throws Exception {
         for (String status : new String[]{"ABNORMAL", "CLOSED"}) {
             RefundService svc = mock(RefundService.class);
@@ -119,10 +119,10 @@ class YeepayRefundNotifyTest {
                     mock(ObjectProvider.class);
             YeepayNotifyService ns = new YeepayNotifyService(mock(RestClient.class), payProvider, provider);
 
-            JsonNode root = json("{\"refundRequestId\":\"RF-" + status + "\",\"status\":\"" + status + "\"}");
+            JsonNode root = json("{\"orderId\":\"O3\",\"refundRequestId\":\"RF-" + status + "\",\"status\":\"" + status + "\"}");
             ns.handleRefundNotify(root, root.toString());
 
-            verify(svc).onRefundResult(eq("RF-" + status), eq(false), anyString());
+            verify(svc).reconcileRefundNotification("O3","RF-"+status,"YEEPAY");
         }
     }
 }

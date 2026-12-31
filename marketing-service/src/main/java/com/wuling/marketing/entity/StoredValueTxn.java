@@ -26,6 +26,8 @@ public class StoredValueTxn {
     private String operationType;
     private Long amount;
     private String status;
+    private Long intentEpoch;
+    private Integer payFenced;
     private String requestHash;
     private String resultMessage;
     private LocalDateTime createTime;

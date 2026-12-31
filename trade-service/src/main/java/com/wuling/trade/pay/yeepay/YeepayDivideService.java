@@ -84,12 +84,16 @@ public class YeepayDivideService {
                 log.warn("易宝分账未受理 orderId={} requestId={} code={} msg={}",
                         orderId, divideRequestId, code, message);
                 // 处理中不算失败：交给查询确认，避免误判后重复分账
-                if ("PROCESSING".equals(text(root, "status"))) {
+                if (code == null || code.isBlank() || "PROCESSING".equals(text(root, "status"))) {
                     return new DivideResult(true, "PROCESSING", text(root, "uniqueDivideNo"),
                             null, List.of());
                 }
                 return new DivideResult(false, null, null,
                         message == null ? "分账失败（" + code + "）" : message, List.of());
+            }
+            // 本次 HTTP 成功不等于资金成功。回执必须包含原请求号，商户/订单/服务商若有回显也必须一致。
+            if (!matchesIdentity(root,orderId,merchantNo,divideRequestId)) {
+                return new DivideResult(true,"PROCESSING",null,"分账回执原请求身份待核证",List.of());
             }
             return new DivideResult(true,
                     text(root, "status"),
@@ -99,7 +103,7 @@ public class YeepayDivideService {
         } catch (Exception e) {
             log.error("易宝分账调用异常 orderId={} requestId={} err={}",
                     orderId, divideRequestId, e.getMessage());
-            return new DivideResult(false, null, null, "分账请求异常：" + e.getMessage(), List.of());
+            return new DivideResult(true, "PROCESSING", null, "分账请求结果未知：" + e.getMessage(), List.of());
         }
     }
 
@@ -169,19 +173,32 @@ public class YeepayDivideService {
     }
 
     /** 查询分账结果（补偿回调丢失）。 */
-    public DivideQueryResult query(String orderId, String divideRequestId) {
+    public DivideQueryResult query(String orderId, String merchantNo, String divideRequestId) {
         Map<String, String> params = new HashMap<>();
         params.put("parentMerchantNo", properties.getMerchantNo());
+        params.put("merchantNo", merchantNo);
         params.put("orderId", orderId);
         params.put("divideRequestId", divideRequestId);
         try {
             YopResponse response = apiClient.get(PATH_QUERY, params);
             JsonNode root = parse(response);
-            return new DivideQueryResult(text(root, "status"), text(root, "message"));
+            if (!"OPR00000".equals(text(root, "code")) || !matchesIdentity(root,orderId,merchantNo,divideRequestId)) {
+                return null;
+            }
+            return new DivideQueryResult(text(root, "status"), text(root, "message"),
+                    text(root, "uniqueDivideNo"), parseDetails(root));
         } catch (Exception e) {
             log.warn("查询易宝分账结果失败 orderId={} err={}", orderId, e.getMessage());
             return null;
         }
+    }
+
+    private boolean matchesIdentity(JsonNode root,String orderId,String merchantNo,String requestId) {
+        String returnedOrder=text(root,"orderId"),returnedMerchant=text(root,"merchantNo"),returnedParent=text(root,"parentMerchantNo");
+        return requestId!=null && !requestId.isBlank() && requestId.equals(text(root,"divideRequestId"))
+                && (returnedOrder==null || orderId.equals(returnedOrder))
+                && (returnedMerchant==null || merchantNo.equals(returnedMerchant))
+                && (returnedParent==null || returnedParent.equals(properties.getMerchantNo()));
     }
 
     /**
@@ -323,6 +340,6 @@ public class YeepayDivideService {
     }
 
     /** 分账查询结果。 */
-    public record DivideQueryResult(String status, String message) {
+    public record DivideQueryResult(String status, String message, String uniqueDivideNo, List<DetailItem> details) {
     }
 }

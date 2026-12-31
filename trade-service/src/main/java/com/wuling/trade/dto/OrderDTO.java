@@ -13,6 +13,12 @@ public class OrderDTO {
     private String orderType;
     private Long leaderUserId;
     private Long leaderSubjectId;
+    private Long promotionOwnerUserId;
+    private Long promotionOwnerSubjectId;
+    private Long promotionRuleVersion;
+    private Boolean promotionFirstOrder;
+    private Long promotionCommission;
+    private Long promotionRegionReward;
     /** SELF / OTHER / PLATFORM; null for historic orders. */
     private String leaderAttributionType;
     /** Admin display name from the subject recorded on the order. */
@@ -100,6 +106,8 @@ public class OrderDTO {
     public static class Split {
         /** 分账快照号（未核销时为 null） */
         private String snapshotNo;
+        /** 分账快照实际入账净额，可能小于原订单实付。 */
+        private Long fundingPaidAmount;
         /** 商品件数 */
         private Integer itemCount;
         /** 供应商成本合计（分）= Σ(成本单价 × 件数) */
@@ -126,6 +134,12 @@ public class OrderDTO {
         private Long netPlatform;
         private Long netSupplier;
         private Long netLeader;
+        private Long promotionCommission;
+        private Long promotionRegionReward;
+        private Long refundPromotionCommission;
+        private Long refundPromotionRegionReward;
+        private Long netPromotionCommission;
+        private Long netPromotionRegionReward;
         private Long base;
     }
 

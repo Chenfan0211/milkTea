@@ -1,4 +1,5 @@
 const api = require('./api');
+const auth = require('./auth');
 
 /**
  * 经营角色（门店 / 投资人 / 资源方）前端支撑层。
@@ -49,15 +50,6 @@ const roleDefinitions = [
     icon: '/assets/icons/lucide/store.svg',
     brandIcon: '/assets/icons/lucide/store-brand.svg',
     whiteIcon: '/assets/icons/lucide/store-white.svg',
-    badgeText: '经营角色'
-  },
-  {
-    id: 'leader',
-    label: '团长',
-    description: '商城分销，按归属用户订单获得分销佣金',
-    icon: '/assets/icons/lucide/users.svg',
-    brandIcon: '/assets/icons/lucide/users-brand.svg',
-    whiteIcon: '/assets/icons/lucide/users-white.svg',
     badgeText: '经营角色'
   }
 ];
@@ -179,7 +171,7 @@ function resolveRoleActionRoute(actionId) {
 }
 
 /** 前端角色 id -> 后端提现接口要求的 roleType 枚举。 */
-const ROLE_TYPE_ENUM = { store: 'STORE', investor: 'INVESTOR', resource: 'CHANNEL', leader: 'LEADER' };
+const ROLE_TYPE_ENUM = { store: 'STORE', investor: 'INVESTOR', resource: 'CHANNEL' };
 
 /** 前端角色 id -> 后端 roleType 枚举；未知返回 null。 */
 function roleTypeOf(roleId) {
@@ -493,9 +485,9 @@ function normalizeWithdrawal(item) {
     id: String(item.id),
     orderNo: item.withdrawNo || '',
     amount: fenToYuanText(amount),
-    feeText: fenToYuanText(fee),
-    arrivalText: fenToYuanText(Math.max(0, amount - fee)),
-    channel: '微信零钱',
+    feeText: item.actualReceivedAmount == null ? '待确认' : fenToYuanText(fee),
+    arrivalText: item.actualReceivedAmount == null ? '待确认' : fenToYuanText(item.actualReceivedAmount),
+    channel: { WXPAY: '微信零钱', YEEPAY: '易宝结算卡', MOCK: '模拟渠道' }[item.fundChannel] || '待确认',
     status: mapWithdrawStatus(item.status),
     time: item.applyTime || item.createTime || '',
     note: item.failureReason || '',
@@ -572,16 +564,26 @@ function normalizeVerifyRecord(item, index) {
 function syncWithdrawalsFromRemote(roleId) {
   const role = roleId || (getCurrentBusinessRole() || {}).id;
   const subjectId = getCurrentSubjectId();
-  if (!role || subjectId == null) return Promise.resolve(null);
-  return api
-    .fetchWithdrawals()
-    .then(page => {
+  const userId = auth.getUserId();
+  if (!role || subjectId == null || !userId) return Promise.resolve(null);
+  const active = () => auth.getUserId() === userId;
+  const load = (current, all = []) =>
+    api.fetchWithdrawals(subjectId, current).then(page => {
+      if (!active()) return [];
       const list = page && Array.isArray(page.records) ? page.records : Array.isArray(page) ? page : [];
+      const combined = all.concat(list);
+      return list.length > 0 && combined.length < Number((page && page.total) || 0)
+        ? load(current + 1, combined)
+        : combined;
+    });
+  return load(1)
+    .then(list => {
+      if (!active()) return null;
       const records = list
         .filter(item => item && Number(item.subjectId) === Number(subjectId))
         .map(normalizeWithdrawal)
         .filter(Boolean);
-      remoteWithdrawRecords[subjectId] = { roleId: role, records };
+      remoteWithdrawRecords[subjectId] = { roleId: role, userId, records };
       return remoteWithdrawRecords[subjectId];
     })
     .catch(() => null);
@@ -593,7 +595,7 @@ function getRemoteWithdrawals(roleId) {
   const subjectId = getCurrentSubjectId();
   if (!role || subjectId == null) return null;
   const cached = remoteWithdrawRecords[subjectId];
-  return cached && cached.roleId === role ? cached.records : null;
+  return cached && cached.roleId === role && cached.userId === auth.getUserId() ? cached.records : null;
 }
 
 /**
@@ -1446,7 +1448,7 @@ function getWithdrawRecordDetail(roleId, recordId) {
  * @param {number} amountYuan 提现金额（元）
  * @returns {Promise<object>} 成功返回后端 Withdrawal；失败抛出异常由页面提示
  */
-function submitWithdraw(amountYuan) {
+function submitWithdraw(amountYuan, fundChannel, clientRequestId) {
   const role = (getCurrentBusinessRole() || {}).id;
   const subjectId = getCurrentSubjectId();
   if (!role || subjectId == null) {
@@ -1460,7 +1462,7 @@ function submitWithdraw(amountYuan) {
   if (amountFen <= 0) {
     return Promise.reject(new Error('请输入有效提现金额'));
   }
-  return api.applyWithdraw(subjectId, roleType, amountFen);
+  return api.applyWithdraw(subjectId, roleType, amountFen, fundChannel, clientRequestId);
 }
 
 /** 收益结算说明（规则页文案）。 */

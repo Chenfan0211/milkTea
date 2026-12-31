@@ -2,9 +2,11 @@ package com.wuling.trade.pay.storedvalue;
 
 import com.wuling.common.api.ResultCode;
 import com.wuling.common.exception.BusinessException;
+import com.wuling.trade.port.SignedFundsClient;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 import org.springframework.web.client.RestClient;
 
@@ -31,6 +33,7 @@ public class RemoteStoredValueBalanceAdapter implements StoredValueBalancePort {
     private static final Logger log = LoggerFactory.getLogger(RemoteStoredValueBalanceAdapter.class);
 
     private final RestClient restClient;
+    @Value("${app.pay.callback-secret:}") private String callbackSecret;
 
     public RemoteStoredValueBalanceAdapter(
             @Qualifier("marketingInternalRestClient") RestClient marketingInternalRestClient) {
@@ -46,7 +49,12 @@ public class RemoteStoredValueBalanceAdapter implements StoredValueBalancePort {
     @Override
     @SuppressWarnings("unchecked")
     public DeductResult deduct(Long userId, long amount, String bizNo, Long storeSubjectId) {
-        Map<String, Object> body = post("/internal/stored-value-orders/balance/pay", userId, amount, bizNo, storeSubjectId);
+        return deductVersioned(userId,amount,bizNo,storeSubjectId,1L);
+    }
+
+    @Override
+    public DeductResult deductVersioned(Long userId,long amount,String bizNo,Long storeSubjectId,long epoch) {
+        Map<String, Object> body = post("/internal/stored-value-orders/balance/pay", userId, amount, bizNo, storeSubjectId,epoch);
         if (body == null) {
             throw new BusinessException(ResultCode.ERROR, "储值余额扣款失败，请稍后重试");
         }
@@ -58,10 +66,26 @@ public class RemoteStoredValueBalanceAdapter implements StoredValueBalancePort {
     }
 
     @Override
+    public String compensatePayAttempt(Long userId,long amount,String bizNo,long epoch) {
+        Map<String,Object> response=post("/internal/stored-value-orders/balance/compensate-pay",userId,amount,bizNo,null,epoch);
+        String outcome=response==null?null:asString(response.get("outcome"));
+        if(!"NO_DEBIT".equals(outcome) && !"COMPENSATED".equals(outcome))throw new BusinessException(ResultCode.ERROR,"余额扣款补偿结果待核证");
+        return outcome;
+    }
+
+    @Override
+    public boolean confirmPayAttempt(Long userId,long amount,String bizNo,long epoch) {
+        Map<String,Object> response=post("/internal/stored-value-orders/balance/confirm-pay",userId,amount,bizNo,null,epoch);
+        if(response==null || !(response.get("confirmed") instanceof Boolean))throw new BusinessException(ResultCode.ERROR,"余额扣款核证结果缺失");
+        return Boolean.TRUE.equals(response.get("confirmed"));
+    }
+
+    @Override
     @SuppressWarnings("unchecked")
     public boolean hasSuccessfulPay(String bizNo) {
         Map<String, Object> body = get("/internal/stored-value-orders/balance/pay-exists", bizNo);
-        return body != null && Boolean.TRUE.equals(body.get("exists"));
+        if(body==null || !(body.get("exists") instanceof Boolean))throw new BusinessException(ResultCode.ERROR,"储值资金记录查询结果未核证");
+        return Boolean.TRUE.equals(body.get("exists"));
     }
 
     @Override
@@ -88,10 +112,7 @@ public class RemoteStoredValueBalanceAdapter implements StoredValueBalancePort {
     @SuppressWarnings("unchecked")
     private Map<String, Object> get(String uri, String bizNo) {
         try {
-            return restClient.get()
-                    .uri(uriBuilder -> uriBuilder.path(uri).queryParam("bizNo", bizNo).build())
-                    .retrieve()
-                    .body(Map.class);
+            return SignedFundsClient.get(restClient,callbackSecret,uri,Map.of("bizNo",bizNo),true);
         } catch (Exception e) {
             log.error("查询储值资金记录失败 uri={} bizNo={} err={}", uri, bizNo, e.getMessage());
             throw new BusinessException(ResultCode.ERROR, "储值余额服务暂不可用，请稍后重试");
@@ -104,19 +125,21 @@ public class RemoteStoredValueBalanceAdapter implements StoredValueBalancePort {
     }
 
     private Map<String, Object> post(String uri, Long userId, long amount, String bizNo, Long storeSubjectId) {
+        return post(uri,userId,amount,bizNo,storeSubjectId,1L);
+    }
+
+    @SuppressWarnings("unchecked")
+    private Map<String,Object> post(String uri,Long userId,long amount,String bizNo,Long storeSubjectId,long epoch) {
         Map<String, Object> payload = new HashMap<>();
         payload.put("userId", userId);
         payload.put("amount", amount);
         payload.put("bizNo", bizNo);
+        payload.put("attemptEpoch",epoch);
         if (storeSubjectId != null) {
             payload.put("storeSubjectId", storeSubjectId);
         }
         try {
-            return restClient.post()
-                    .uri(uri)
-                    .body(payload)
-                    .retrieve()
-                    .body(Map.class);
+            return SignedFundsClient.post(restClient,callbackSecret,uri,payload);
         } catch (Exception e) {
             log.error("调用储值余额接口失败 uri={} userId={} amount={} bizNo={} err={}",
                     uri, userId, amount, bizNo, e.getMessage());

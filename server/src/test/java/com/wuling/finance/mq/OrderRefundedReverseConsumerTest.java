@@ -37,7 +37,7 @@ class OrderRefundedReverseConsumerTest {
 
     @Test
     void derivesStableOrderMessageIdAndSkipsDuplicateDelivery() throws Exception {
-        when(idempotent.tryAcquire("ORDER-1:REFUND-1:REVERSE")).thenReturn(true, false);
+        when(idempotent.isConsumed("ORDER-1:REFUND-1:REVERSE")).thenReturn(false, true);
 
         Message first = message("{\"orderNo\":\"ORDER-1\",\"refundNo\":\"REFUND-1\"}");
         Message duplicate = message("{\"orderNo\":\"ORDER-1\",\"refundNo\":\"REFUND-1\"}");
@@ -49,13 +49,15 @@ class OrderRefundedReverseConsumerTest {
                 .get(MqConstants.HEADER_MESSAGE_ID));
         assertEquals("ORDER-1:REFUND-1:REVERSE", duplicate.getMessageProperties().getMessageId());
         verify(ledgerService, times(1)).reverseForOrder("ORDER-1", "REFUND-1", 10000);
-        verify(idempotent, times(2)).tryAcquire("ORDER-1:REFUND-1:REVERSE");
+        verify(idempotent, times(2)).isConsumed("ORDER-1:REFUND-1:REVERSE");
+        verify(idempotent).markConsumed("ORDER-1:REFUND-1:REVERSE");
+        verify(idempotent, org.mockito.Mockito.never()).tryAcquire("ORDER-1:REFUND-1:REVERSE");
         verify(channel, times(2)).basicAck(anyLong(), eq(false));
     }
 
     @Test
     void acceptsEventOutboxPayloadWrapper() throws Exception {
-        when(idempotent.tryAcquire("evt-100")).thenReturn(true);
+        when(idempotent.isConsumed("evt-100")).thenReturn(false);
 
         Message message = message("""
                 {"eventId":"evt-100","payload":{"orderNo":"ORDER-2","refundNo":"REFUND-2"}}
@@ -69,7 +71,7 @@ class OrderRefundedReverseConsumerTest {
 
     @Test
     void routesMallPartialRefundWithExactSubjectShares() throws Exception {
-        when(idempotent.tryAcquire("ORDER-M:REFUND-M:REVERSE")).thenReturn(true);
+        when(idempotent.isConsumed("ORDER-M:REFUND-M:REVERSE")).thenReturn(false);
         Message event = message("""
                 {"orderNo":"ORDER-M","refundNo":"REFUND-M","refundRatio":5000,
                  "subjectRefundAmounts":{"201":400,"301":100},

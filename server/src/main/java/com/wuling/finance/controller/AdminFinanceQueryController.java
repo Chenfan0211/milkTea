@@ -23,6 +23,8 @@ public class AdminFinanceQueryController {
 
     private final JdbcTemplate jdbcTemplate;
     private final LedgerService ledgerService;
+    @org.springframework.beans.factory.annotation.Autowired
+    private com.wuling.auth.service.AdminRbacGuard guard;
 
     public AdminFinanceQueryController(JdbcTemplate jdbcTemplate, LedgerService ledgerService) {
         this.jdbcTemplate = jdbcTemplate;
@@ -121,6 +123,7 @@ public class AdminFinanceQueryController {
                 + "          when 'INVESTOR' then '投资人账户'"
                 + "          when 'SUPPLIER' then '供应商账户'"
                 + "          when 'LEADER' then '团长账户'"
+                + "          when 'PROMOTER' then '个人收益账户'"
                 + "          else '未知账户' end) end as account_name,"
                 + " f.order_id,"
                 + " coalesce(f.order_no, o.order_no) as order_no,"
@@ -198,6 +201,14 @@ public class AdminFinanceQueryController {
             Object orderId = row.get("orderId");
             row.put("orderType", orderId == null ? null : orderTypes.get(((Number) orderId).longValue()));
             row.put("leaderAmount", row.get("leaderAmount") == null ? 0L : row.get("leaderAmount"));
+            if (row.get("promotionRuleVersion") != null) {
+                var refunds = jdbcTemplate.queryForMap("select coalesce(sum(commission_refund),0) as commissionRefund,coalesce(sum(region_refund),0) as regionRefund from promotion_refund_posting where order_id=?",orderId);
+                long commissionRefund=((Number)refunds.get("commissionRefund")).longValue(), regionRefund=((Number)refunds.get("regionRefund")).longValue();
+                row.put("refundPromotionCommission",commissionRefund);
+                row.put("refundPromotionRegionReward",regionRefund);
+                row.put("netPromotionCommission",((Number)row.get("promotionCommission")).longValue()-commissionRefund);
+                row.put("netPromotionRegionReward",((Number)row.get("promotionRegionReward")).longValue()-regionRefund);
+            }
             row.put("summary", summarizeOrderItems(orderId));
         }
         return Result.ok(page);
@@ -272,6 +283,7 @@ public class AdminFinanceQueryController {
     public Result<PageResult<Map<String, Object>>> reconcile(@RequestParam(defaultValue = "1") long current,
                                                              @RequestParam(defaultValue = "10") long size,
                                                              @RequestParam(required = false) String status) {
+        guard.assertMenuAccess("finance_reconcile","资金对账");
         StringBuilder where = new StringBuilder(" where deleted = 0");
         List<Object> args = new ArrayList<>();
         if (status != null && !status.isBlank()) {

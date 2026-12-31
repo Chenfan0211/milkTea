@@ -1,11 +1,9 @@
 package com.wuling.trade.pay.payout;
 
 import com.wechat.pay.java.service.transferbatch.TransferBatchService;
-import com.wechat.pay.java.service.transferbatch.model.GetTransferBatchByOutNoRequest;
 import com.wechat.pay.java.service.transferbatch.model.GetTransferDetailByOutNoRequest;
 import com.wechat.pay.java.service.transferbatch.model.InitiateBatchTransferRequest;
 import com.wechat.pay.java.service.transferbatch.model.InitiateBatchTransferResponse;
-import com.wechat.pay.java.service.transferbatch.model.TransferBatchEntity;
 import com.wechat.pay.java.service.transferbatch.model.TransferDetailInput;
 import com.wechat.pay.java.service.transferbatch.model.TransferDetailEntity;
 import com.wuling.trade.pay.wxpay.WxPayProperties;
@@ -39,6 +37,8 @@ public class WxPayoutGateway implements PayoutGateway {
 
     private final TransferBatchService transferBatchService;
     private final WxPayProperties properties;
+    @org.springframework.beans.factory.annotation.Value("${app.pay.callback-secret:}")
+    private String payoutSecret;
 
     public WxPayoutGateway(TransferBatchService transferBatchService,
                            WxPayProperties properties) {
@@ -53,6 +53,11 @@ public class WxPayoutGateway implements PayoutGateway {
 
     @Override
     public PayoutResult transfer(String outTradeNo, long amountFen, PayeeRef payee, String remark) {
+        if (payee == null || !java.util.Objects.equals(properties.getMchId(),payee.yeepayMerchantNo()) || !StringUtils.hasText(properties.getMchId())) {
+            return new PayoutResult(false,null,"微信出款商户未确认");
+        }
+        if (payee.wxAppId()!=null && !payee.wxAppId().equals(properties.getAppId()))
+            return new PayoutResult(false,null,"微信原收款应用已变更");
         String openid = payee == null ? null : payee.wxOpenid();
         if (!StringUtils.hasText(openid)) {
             return new PayoutResult(false, null, "收款人 openid 缺失");
@@ -88,21 +93,32 @@ public class WxPayoutGateway implements PayoutGateway {
             // 受理成功：batchId 为微信批次号
             return new PayoutResult(true, response.getBatchId(), null);
         } catch (Exception e) {
-            log.error("微信转账受理失败 outTradeNo={} err={}", outTradeNo, e.getMessage());
-            return new PayoutResult(false, null, "微信转账受理失败：" + e.getMessage());
+            log.warn("微信转账提交结果待确认 outTradeNo={} err={}", outTradeNo, e.getMessage());
+            return new PayoutResult(true, null, "微信转账提交结果待确认：" + e.getMessage());
         }
     }
 
     @Override
     public PayoutQueryResult query(String outTradeNo, String yeepayMerchantNo) {
+        return query(outTradeNo,yeepayMerchantNo,null,null,null);
+    }
+
+    @Override
+    public PayoutQueryResult query(String outTradeNo,String yeepayMerchantNo,String originalParentMerchantNo,String expectedAppId,String expectedFingerprint) {
+        if (!StringUtils.hasText(yeepayMerchantNo) || !yeepayMerchantNo.equals(properties.getMchId())) return null;
+        if (!StringUtils.hasText(expectedAppId) || !StringUtils.hasText(expectedFingerprint)) return null;
         try {
             // 优先按商户转账单号查明细（单笔语义）
             GetTransferDetailByOutNoRequest detailRequest = new GetTransferDetailByOutNoRequest();
             detailRequest.setOutDetailNo(outTradeNo);
             detailRequest.setOutBatchNo("B" + outTradeNo);
             TransferDetailEntity detail = transferBatchService.getTransferDetailByOutNo(detailRequest);
-            if (detail != null && detail.getDetailStatus() != null) {
-                return new PayoutQueryResult(detail.getDetailStatus(), null);
+            if (detail != null && detail.getDetailStatus() != null && outTradeNo.equals(detail.getOutDetailNo()) && ("B"+outTradeNo).equals(detail.getOutBatchNo())
+                    && yeepayMerchantNo.equals(detail.getMchid()) && expectedAppId.equals(detail.getAppid())
+                    && expectedFingerprint.equals(com.wuling.common.security.PayoutCardFingerprint.ofOpenid(detail.getAppid(),detail.getOpenid(),payoutSecret))) {
+                String status=detail.getDetailStatus();
+                Long received="SUCCESS".equals(status)?detail.getTransferAmount():"FAIL".equals(status)?Long.valueOf(0L):null;
+                return new PayoutQueryResult(status, null, detail.getTransferAmount(), received, received==null?null:0L, detail.getDetailId());
             }
             return null;
         } catch (Exception e) {

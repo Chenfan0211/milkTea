@@ -6,13 +6,11 @@ import com.wuling.common.mq.MqConstants;
 import com.wuling.common.mq.MqIdempotent;
 import com.wuling.common.mq.event.OrderVerifiedEvent;
 import com.wuling.finance.service.LedgerService;
-import com.wuling.finance.service.SplitCalculator;
-import com.wuling.finance.entity.SplitRule;
+import com.wuling.finance.service.SplitLedgerDispatcher;
 import org.springframework.amqp.core.Message;
 import org.springframework.amqp.rabbit.annotation.RabbitListener;
 import org.springframework.stereotype.Component;
 
-import java.util.List;
 
 /**
  * 核销分账消费者（第 6 期新增）。
@@ -45,46 +43,9 @@ public class OrderVerifiedSplitConsumer extends AbstractMqConsumer {
     @RabbitListener(queues = MqConstants.FINANCE_SPLIT_QUEUE)
     public void onOrderVerified(Message message, Channel channel) {
         FinanceMqEventReader.ensureStableMessageId(message, objectMapper, "SPLIT");
-        consume(message, channel, msg -> {
+        consumeAfterSuccess(message, channel, msg -> {
             OrderVerifiedEvent event = FinanceMqEventReader.read(objectMapper, msg, OrderVerifiedEvent.class);
-            if (event.getOrderId() == null || event.getOrderNo() == null) {
-                throw new IllegalArgumentException("分账事件缺少必要字段 orderId/orderNo");
-            }
-            // quantity 必须透传：成本价与平台提成都是单价（分/件），
-            // 丢了件数会把多件订单的成本与提成算成 1 件，平台剩余被高估。
-            List<SplitCalculator.LineItem> lines = event.getLines() == null ? List.of()
-                    : event.getLines().stream()
-                            .map(l -> new SplitCalculator.LineItem(l.getSupplierSubjectId(), l.getAmount(),
-                                    l.getPlatformCommission(), l.getCostPrice(), l.getQuantity(),
-                                    l.getDistributionCommission() == null ? 0L : l.getDistributionCommission()))
-                            .toList();
-
-            SplitRule ruleSnapshot = null;
-            if (event.getSplitRuleSnapshot() != null) {
-                var snapshot = event.getSplitRuleSnapshot();
-                ruleSnapshot = new SplitRule();
-                ruleSnapshot.setId(snapshot.getRuleId());
-                ruleSnapshot.setStatus("enabled");
-                ruleSnapshot.setStoreRatio(snapshot.getStoreRatio());
-                ruleSnapshot.setChannelRatio(snapshot.getChannelRatio());
-                ruleSnapshot.setInvestorRatio(snapshot.getInvestorRatio());
-                ruleSnapshot.setInvestorThresholdAmount(snapshot.getInvestorThresholdAmount());
-                ruleSnapshot.setInvestorRatioAfter(snapshot.getInvestorRatioAfter());
-            }
-            ledgerService.executeSplit(
-                    event.getOrderId(),
-                    event.getOrderNo(),
-                    event.getPaidAmount() == null ? 0L : event.getPaidAmount(),
-                    event.getItemCount() == null ? 0 : event.getItemCount(),
-                    event.getStoreSubjectId(),
-                    event.getChannelSubjectId(),
-                    event.getFirstProductId(),
-                    event.getSplitRuleId(),
-                    ruleSnapshot,
-                    event.getPlatformCommission() == null ? 0L : event.getPlatformCommission(),
-                    lines,
-                    Boolean.TRUE.equals(event.getMallOrder()),
-                    event.getLeaderSubjectId());
+            SplitLedgerDispatcher.apply(ledgerService,event);
             log.info("核销分账完成 orderNo={}", event.getOrderNo());
 
             // 本地记账完成后发起易宝分账。
