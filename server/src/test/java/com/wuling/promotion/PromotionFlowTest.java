@@ -239,6 +239,32 @@ class PromotionFlowTest {
     }
 
     @Test
+    void verifiedYeepayPaymentRecordsActualChannelInsteadOfRequestedWechat() {
+        var created=tx.execute(status->purchases.upgrade(1,"VIP","WXPAY","yeepay-1"));
+        String no=(String)created.get("orderNo");
+        assertThat(created).containsEntry("payChannel","WXPAY");
+
+        var paid=tx.execute(status->purchases.markPaid(no,"yeepay-transaction",19800,"YEEPAY"));
+
+        assertThat(paid).containsEntry("payStatus","PAID").containsEntry("payChannel","YEEPAY");
+        assertThat(purchases.order(no,1L)).containsEntry("payChannel","YEEPAY");
+        assertThat(purchases.adminOrders(1,10,no).getRecords().get(0)).containsEntry("payChannel","YEEPAY");
+    }
+
+    @Test
+    void repeatedVerifiedPaymentRepairsHistoricalChannelWithoutRepeatingLevelChange() {
+        var created=tx.execute(status->purchases.upgrade(1,"VIP","WXPAY","yeepay-2"));
+        String no=(String)created.get("orderNo");
+        var paid=tx.execute(status->purchases.markPaid(no,"yeepay-transaction",19800,"YEEPAY"));
+        jdbc.update("UPDATE promotion_purchase SET pay_channel='WXPAY' WHERE order_no=?",no);
+
+        var verified=tx.execute(status->purchases.markPaid(no,"yeepay-transaction",19800,"YEEPAY"));
+
+        assertThat(verified).containsEntry("payChannel","YEEPAY").containsEntry("paidAt",paid.get("paidAt"));
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM promotion_level_log WHERE user_id=1",Long.class)).isEqualTo(1L);
+    }
+
+    @Test
     void firstBindingRemainsUniqueAcrossConcurrentRequests() throws Exception {
         String a=(String)tx.execute(status->identities.profile(1)).get("inviteCode");
         String b=(String)tx.execute(status->identities.profile(2)).get("inviteCode");

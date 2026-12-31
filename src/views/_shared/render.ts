@@ -41,6 +41,7 @@ export const COMMON_STATUS_LABELS: Record<string, string> = {
   VERIFIED: '已核销',
   COMPLETED: '已完成',
   CANCELED: '已取消',
+  CANCELLED: '已取消',
   REFUNDED: '已退款',
   PAYING: '支付中',
   CLOSED: '已关闭',
@@ -82,6 +83,7 @@ export function statusMap(def: Record<string, [string, TagType?]>): StatusMap {
  */
 export const PAY_CHANNEL_LABELS: Record<string, string> = {
   WXPAY: '微信支付',
+  YEEPAY: '易宝支付',
   MOCK: '模拟支付',
   STORED_VALUE: '储值支付',
   BALANCE: '储值余额'

@@ -433,6 +433,8 @@ public class OrderDivideService {
                 return;
             }
         }
+        // 禁用通道时仍可核证历史清算通知，但不得触发新的真实分账。
+        if (!yeepayEnabled) return;
         Map<String, List<DivideItem>> priorRequests = new LinkedHashMap<>();
         List<DivideItem> fresh = new ArrayList<>();
         for (SettlementRecord record : records) {

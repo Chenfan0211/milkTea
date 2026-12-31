@@ -9,6 +9,7 @@ import com.wuling.trade.pay.wxpay.WxPayPrepayResult;
 import com.wuling.trade.port.UserQueryPort;
 import com.wuling.trade.service.PaymentGateway;
 import com.wuling.trade.service.PaymentGatewayResolver;
+import com.wuling.trade.service.PaymentService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Qualifier;
@@ -63,6 +64,10 @@ public class PromotionPaymentService {
     }
 
     public WxPayPrepayResult prepay(String orderNo,long userId) {
+        return prepay(orderNo, userId, null);
+    }
+
+    public WxPayPrepayResult prepay(String orderNo, long userId, String clientIp) {
         Map<String,Object> order=ownedOrder(orderNo,userId);
         if(!"UNPAID".equals(order.get("payStatus"))) throw bad("等级订单不可重复支付");
         String openid=users.findOpenid(userId);
@@ -102,8 +107,8 @@ public class PromotionPaymentService {
             }
             if(queried!=null && "CLOSED".equalsIgnoreCase(queried.tradeState()))
                 throw bad("原支付订单已关单，请取消后重新开通");
-            WxPayPrepayResult result=gateway.prepayForMiniApp(orderNo,amount(current),openid,
-                    "商城推广等级开通",LocalDateTime.now().plusMinutes(15));
+            WxPayPrepayResult result=PaymentService.prepayWithIp(gateway,orderNo,amount(current),openid,
+                    "商城推广等级开通",LocalDateTime.now().plusMinutes(15),clientIp);
             if(result==null || result.getParams()==null || !present(result.getParams().getTimeStamp())
                     || !present(result.getParams().getNonceStr()) || !present(result.getParams().getPackageValue())
                     || !present(result.getParams().getPaySign()) || !present(result.getParams().getSignType()))

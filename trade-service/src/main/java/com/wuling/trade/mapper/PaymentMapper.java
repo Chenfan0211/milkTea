@@ -12,7 +12,7 @@ public interface PaymentMapper extends BaseMapper<Payment> {
             + "ORDER BY CASE WHEN standard_status IN ('PAID','REFUNDING','REFUNDED') THEN 0 ELSE 1 END, id DESC LIMIT 1 FOR UPDATE")
     Payment selectCanonicalOrderPayment(@Param("orderNo") String orderNo);
 
-    @Select("SELECT * FROM payment WHERE biz_type IN ('ORDER','STORED_VALUE') AND channel IN ('WXPAY','YEEPAY') AND standard_status='PAYING' "
+    @Select("SELECT * FROM payment WHERE biz_type IN ('ORDER','STORED_VALUE','PROMOTION') AND channel IN ('WXPAY','YEEPAY') AND standard_status='PAYING' "
             + "AND deleted=0 AND id>#{afterId} ORDER BY id ASC LIMIT #{limit}")
     List<Payment> selectPayingBatch(@Param("afterId") long afterId, @Param("limit") int limit);
 

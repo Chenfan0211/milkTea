@@ -2,6 +2,7 @@ package com.wuling.trade.pay.promotion;
 
 import com.wuling.common.api.Result;
 import com.wuling.security.CurrentUser;
+import com.wuling.trade.pay.ClientIpResolver;
 import com.wuling.trade.pay.wxpay.WxPayPrepayResult;
 import org.springframework.web.bind.annotation.*;
 import java.util.Map;
@@ -16,7 +17,7 @@ public class PromotionPaymentController {
 
     @PostMapping("/prepay")
     public Result<WxPayPrepayResult> prepay(@RequestBody Prepay request) {
-        return Result.ok(payments.prepay(request.orderNo(),CurrentUser.require()));
+        return Result.ok(payments.prepay(request.orderNo(),CurrentUser.require(),ClientIpResolver.resolve()));
     }
     @PostMapping("/refund")
     public Result<Map<String,Object>> refund(@RequestBody Refund request) {

@@ -3,6 +3,7 @@ package com.wuling.marketing.service;
 import com.wuling.marketing.entity.StoredValueTxn;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
+import org.springframework.util.StringUtils;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -42,7 +43,32 @@ public class StoredValueFundingService {
     public boolean matchesRecharge(long userId,String orderNo,long amount,String transactionId,String channel,String merchantNo){
         Long count=jdbc.queryForObject("select count(*) from stored_value_funding_lot where user_id=? and source_no=? and amount=? and transaction_id=? and source_channel=? and merchant_no=?",
                 Long.class,userId,orderNo,amount,transactionId,channel,merchantNo);
-        return count!=null && count==1;
+        if (count != null && count == 1) return true;
+
+        // 已入账历史充值未建来源批次，不能因重复通知重建本金或改写旧余额。
+        // 如果来源批次已经存在，则必须与其完全匹配，禁止回退到历史凭证校验。
+        Long existingLots = jdbc.queryForObject("select count(*) from stored_value_funding_lot where source_no=?", Long.class, orderNo);
+        if (existingLots == null || existingLots != 0) return false;
+
+        // 历史版本用 PAY+数字创建预支付单，成功时仅更新营销订单，支付单可能仍为 PAYING。
+        // 新版使用 CZPAY- 固定支付号，必须存在来源批次。这里读取已提交凭证，不能锁 trade 正在处理的支付行。
+        List<Boolean> historicalPayments = jdbc.query("select payment_no,order_no,biz_no,amount,channel,transaction_id,fund_merchant_no,standard_status from payment where biz_type='STORED_VALUE' and deleted=0 and (order_no=? or biz_no=?)",
+                (rs, row) -> {
+                    String paymentNo = rs.getString("payment_no");
+                    String originalOrder = rs.getString("order_no");
+                    String originalBiz = rs.getString("biz_no");
+                    String originalTransaction = rs.getString("transaction_id");
+                    String originalMerchant = rs.getString("fund_merchant_no");
+                    String status = rs.getString("standard_status");
+                    return paymentNo != null && paymentNo.matches("PAY[0-9]+")
+                            && (!StringUtils.hasText(originalOrder) || orderNo.equals(originalOrder))
+                            && (!StringUtils.hasText(originalBiz) || orderNo.equals(originalBiz))
+                            && rs.getLong("amount") == amount && channel.equals(rs.getString("channel"))
+                            && (!StringUtils.hasText(originalTransaction) || transactionId.equals(originalTransaction))
+                            && (!StringUtils.hasText(originalMerchant) || merchantNo.equals(originalMerchant))
+                            && ("PAYING".equals(status) || "PAID".equals(status));
+                }, orderNo, orderNo);
+        return !historicalPayments.isEmpty() && historicalPayments.stream().allMatch(Boolean.TRUE::equals);
     }
 
     public void recordPay(StoredValueTxn txn) {

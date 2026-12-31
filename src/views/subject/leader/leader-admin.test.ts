@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { generatedRoutes } from '../../../router/elegant/routes';
+import { payChannelLabel, renderTag } from '../../_shared/render';
 
 const read = (path: string) => readFileSync(new URL(path, import.meta.url), 'utf8');
 
@@ -32,6 +33,17 @@ test('直属粉丝的历史迁移来源在归属列表及日志中显示中文',
   assert.match(page, /LEGACY_LEADER:\s*'历史团长'/);
   assert.match(page, /LEGACY_REFERRER:\s*'历史注册邀请'/);
   assert.match(page, /LEGACY_REFERRAL:\s*'历史邀请记录'/);
+});
+
+test('推广购买单的实际易宝渠道显示中文', () => {
+  assert.equal(payChannelLabel('YEEPAY'), '易宝支付');
+  assert.equal(payChannelLabel('WXPAY'), '微信支付');
+});
+
+test('推广购买单的后台取消状态显示中文', () => {
+  const cancelled = renderTag('payStatus', {})({ payStatus: 'CANCELLED' });
+  const slots = cancelled.children as { default: () => string };
+  assert.equal(slots.default(), '已取消');
 });
 
 test('财务管理保留单独的权限入口与真实收益、分红接口', () => {

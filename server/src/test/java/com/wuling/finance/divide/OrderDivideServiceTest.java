@@ -49,12 +49,14 @@ class OrderDivideServiceTest {
     private final AtomicReference<List<SettlementRecord>> selected = new AtomicReference<>(List.of());
     private final AtomicReference<List<SettlementRecord>> locked = new AtomicReference<>(List.of());
     private MockRestServiceServer remote;
+    private RestClient internalClient;
     private OrderDivideService service;
 
     @SuppressWarnings("unchecked")
     @BeforeEach void setup() {
         RestClient.Builder builder = RestClient.builder().baseUrl("http://trade");
         remote = MockRestServiceServer.bindTo(builder).build();
+        internalClient = builder.build();
         ObjectProvider<PayoutAccountPort> payout = mock(ObjectProvider.class);
         when(tx.getTransaction(any())).thenAnswer(ignored -> new SimpleTransactionStatus());
         when(mapper.selectList(any())).thenAnswer(ignored -> selected.get());
@@ -71,7 +73,7 @@ class OrderDivideServiceTest {
         when(jdbc.queryForObject(contains("select count(*) from refund_dispatch_history"),eq(Long.class),eq("M1"))).thenReturn(0L);
         when(jdbc.update(contains("divide_status in ('SUCCESS','REVIEW') and update_time<=?"),eq(8L),eq("DV-original"),any(java.time.LocalDateTime.class))).thenReturn(1);
         when(onboard.yeepayMerchantNo(2L)).thenReturn("supplier");
-        service = new OrderDivideService(mapper, onboard, builder.build(), "yeepay",
+        service = new OrderDivideService(mapper, onboard, internalClient, "yeepay",
                 mock(SplitSnapshotMapper.class), 0L, jdbc, payout, subjects, config, tx);
         service.setCallbackSecret(SECRET);
     }
@@ -321,6 +323,25 @@ class OrderDivideServiceTest {
         assertEquals(1,service.retryPendingDivides(10));
         assertEquals(SettlementRecord.CLEARING_SUCCESS,item.getClearingStatus());
         assertEquals(1,requests.size());remote.verify();
+    }
+
+    @Test void clearingCallbackWithDisabledChannelRecordsProofWithoutDispatchingDivide() {
+        var item = row(1L, 2L, "YEEPAY", SettlementRecord.DIVIDE_PENDING_CLEARING, null);
+        item.setClearingStatus(SettlementRecord.CLEARING_PENDING);
+        selected.set(List.of(item));
+        locked.set(List.of(item));
+        @SuppressWarnings("unchecked") ObjectProvider<PayoutAccountPort> payout = mock(ObjectProvider.class);
+        OrderDivideService disabled = new OrderDivideService(mapper, onboard, internalClient, "",
+                mock(SplitSnapshotMapper.class), 0L, jdbc, payout, subjects, config, tx);
+        disabled.setCallbackSecret(SECRET);
+        nextClearing(10000L);
+
+        disabled.onClearingSuccess("M1");
+
+        assertEquals(SettlementRecord.CLEARING_SUCCESS, item.getClearingStatus());
+        assertEquals(SettlementRecord.DIVIDE_PENDING_CLEARING, item.getDivideStatus());
+        assertTrue(requests.isEmpty());
+        remote.verify();
     }
 
     @Test void insufficientActualClearedBalanceCannotStartExternalDivide() {

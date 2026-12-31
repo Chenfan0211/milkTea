@@ -8,7 +8,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
-/** 商城微信支付通知丢失的主动查单补偿入口。 */
+/** 商品订单、储值充值及推广等级开通支付通知丢失的主动查单补偿入口。 */
 @Component
 public class PaymentReconcileJob {
     private static final Logger log = LoggerFactory.getLogger(PaymentReconcileJob.class);

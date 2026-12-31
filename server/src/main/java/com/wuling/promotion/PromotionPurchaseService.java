@@ -93,6 +93,11 @@ public class PromotionPurchaseService {
     @Transactional(rollbackFor = Exception.class)
     public Map<String,Object> markPaid(String orderNo,String transactionId,long amount,String channel) {
         if(transactionId==null||transactionId.isBlank()||transactionId.length()>128) throw bad("付款流水号无效");
+        String actualChannel=switch(channel==null?"":channel.trim().toUpperCase(Locale.ROOT)) {
+            case "WX","WECHAT","WXPAY","WX_PAY" -> "WXPAY";
+            case "YEEPAY","YEEPAY_WECHAT" -> "YEEPAY";
+            default -> throw bad("付款渠道无效");
+        };
         identities.lockState();
         // Read and lock the user before locking the purchase row (same order as upgrade).
         long userId=userId(read(orderNo,false));
@@ -102,6 +107,11 @@ public class PromotionPurchaseService {
         String status=(String)order.get("pay_status");
         if(List.of("PAID","REFUNDED","REFUNDING").contains(status)) {
             if(!Objects.equals(transactionId,order.get("transaction_id"))) throw bad("支付订单流水不一致");
+            // A verified replay for the original transaction can correct earlier checkout-channel labels.
+            if(!actualChannel.equals(order.get("pay_channel"))) {
+                jdbc.update("UPDATE promotion_purchase SET pay_channel=? WHERE order_no=?",actualChannel,orderNo);
+                return view(read(orderNo,false));
+            }
             return view(order);
         }
         // A verified gateway payment is the financial fact. If a close callback
@@ -110,8 +120,8 @@ public class PromotionPurchaseService {
         String level=PromotionIdentityService.levelOf(user);
         String target=(String)order.get("target_level");
         // Always record verified payment; administrative elevation must never be downgraded by delayed callback.
-        jdbc.update("UPDATE promotion_purchase SET pay_status='PAID',transaction_id=?,paid_at=NOW() WHERE order_no=?",
-                transactionId,orderNo);
+        jdbc.update("UPDATE promotion_purchase SET pay_status='PAID',transaction_id=?,pay_channel=?,paid_at=NOW() WHERE order_no=?",
+                transactionId,actualChannel,orderNo);
         if(!"CANCELLED".equals(status) && PromotionRule.LEVELS.indexOf(target)>PromotionRule.LEVELS.indexOf(level)
                 && PromotionRule.LEVELS.indexOf(level)>=PromotionRule.LEVELS.indexOf((String)order.get("previous_level")))
             changeLevel(userId,level,target,"PURCHASE",orderNo,"payment",null);

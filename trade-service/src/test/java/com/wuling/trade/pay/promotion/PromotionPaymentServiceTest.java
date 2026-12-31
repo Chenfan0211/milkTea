@@ -5,24 +5,33 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.wuling.common.exception.BusinessException;
 import com.wuling.common.security.InternalFundsSigner;
+import com.wuling.security.CurrentUser;
 import com.wuling.trade.entity.Payment;
 import com.wuling.trade.mapper.PaymentMapper;
 import com.wuling.trade.pay.wxpay.WxPayParams;
 import com.wuling.trade.pay.wxpay.WxPayPrepayResult;
+import com.wuling.trade.pay.yeepay.YeepayPaymentGateway;
 import com.wuling.trade.port.UserQueryPort;
 import com.wuling.trade.service.PaymentGateway;
 import com.wuling.trade.service.PaymentGatewayResolver;
+import com.wuling.trade.service.PaymentReconcileJob;
+import com.wuling.trade.service.PaymentService;
+import org.apache.ibatis.annotations.Select;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.mock.http.client.MockClientHttpRequest;
+import org.springframework.mock.web.MockHttpServletRequest;
+import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.test.web.client.ExpectedCount;
 import org.springframework.test.web.client.MockRestServiceServer;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.SimpleTransactionStatus;
 import org.springframework.web.client.RestClient;
+import org.springframework.web.context.request.RequestContextHolder;
+import org.springframework.web.context.request.ServletRequestAttributes;
 
 import java.time.LocalDateTime;
 import java.util.*;
@@ -52,6 +61,7 @@ class PromotionPaymentServiceTest {
     private Payment payment;
     private boolean failPaidResponse;
     private MockRestServiceServer server;
+    private RestClient serverClient;
     private PromotionPaymentService service;
 
     @BeforeEach void setup() {
@@ -84,7 +94,8 @@ class PromotionPaymentServiceTest {
                         return signedResponse(request,body,response);
                     });
         }
-        service=new PromotionPaymentService(payments,resolver,users,builder.build(),jdbc,transactions);
+        serverClient=builder.build();
+        service=new PromotionPaymentService(payments,resolver,users,serverClient,jdbc,transactions);
         service.setCallbackSecret(SECRET);
     }
 
@@ -102,6 +113,50 @@ class PromotionPaymentServiceTest {
         assertThat(payment.getPrepayId()).isEqualTo("real-prepay");
         assertThat(payment.getStandardStatus()).isEqualTo("PAYING");
         assertThat(payment.getFundMerchantNo()).isEqualTo("mch");
+    }
+
+    @Test void yeepayPromotionPrepayUsesForwardedClientIp() {
+        YeepayPaymentGateway yeepay=mock(YeepayPaymentGateway.class);
+        when(yeepay.channel()).thenReturn("YEEPAY");
+        when(yeepay.fundMerchantNo()).thenReturn("mch");
+        when(yeepay.prepayForMiniApp(eq(ORDER),eq(AMOUNT),eq("open1"),anyString(),any(LocalDateTime.class),eq("203.0.113.7")))
+                .thenReturn(prepayResult());
+        var promotion=new PromotionPaymentService(payments,new PaymentGatewayResolver(List.of(yeepay),"YEEPAY"),users,serverClient,jdbc,transactions);
+        promotion.setCallbackSecret(SECRET);
+
+        var request=new MockHttpServletRequest();
+        request.addHeader("X-Forwarded-For","10.1.0.5, 203.0.113.7, 192.168.1.2");
+        request.addHeader("X-Real-IP","203.0.113.8");
+        request.setRemoteAddr("10.1.0.6");
+        RequestContextHolder.setRequestAttributes(new ServletRequestAttributes(request));
+        CurrentUser.set(1L);
+        try {
+            var controller=new PromotionPaymentController(promotion);
+            assertThat(controller.prepay(new PromotionPaymentController.Prepay(ORDER)).getData().getPrepayId()).isEqualTo("real-prepay");
+            assertThat(payment.getChannel()).isEqualTo("YEEPAY");
+            verify(yeepay).prepayForMiniApp(eq(ORDER),eq(AMOUNT),eq("open1"),anyString(),any(LocalDateTime.class),eq("203.0.113.7"));
+        } finally {
+            RequestContextHolder.resetRequestAttributes();
+            CurrentUser.clear();
+        }
+    }
+
+    @Test void paymentSweepRecoversLostPromotionNotification() throws Exception {
+        // 锁定定时扫描的 mapper 业务类型合同，避免共享查单路径正确但从未扫描推广支付。
+        var select=PaymentMapper.class.getMethod("selectPayingBatch",long.class,int.class).getAnnotation(Select.class);
+        assertThat(String.join(" ",select.value())).contains("biz_type IN ('ORDER','STORED_VALUE','PROMOTION')", "standard_status='PAYING'");
+        payment=payment("PAYING");
+        when(payments.selectPayingBatch(0L,100)).thenReturn(List.of(payment));
+        when(payments.selectById(1L)).thenAnswer(call->payment);
+        when(payments.selectByIdForUpdate(1L)).thenAnswer(call->payment);
+        when(gateway.queryOrder(ORDER)).thenReturn(query("SUCCESS","TX"));
+        var common=new PaymentService(null,payments,null,new PaymentGatewayResolver(List.of(gateway),"WXPAY"),null,null,null,null,null,null,null);
+        ReflectionTestUtils.setField(common,"promotionPayments",service);
+
+        assertThat(new PaymentReconcileJob(payments,common,true,100).sweep()).isEqualTo(1);
+        assertThat(payment.getStandardStatus()).isEqualTo("PAID");
+        assertThat(grade.get("payStatus")).isEqualTo("PAID");
+        assertThat(paidCallbacks.get()).isEqualTo(1);
     }
 
     @Test void prepayFailureKeepsOriginalPaymentRecordAndUnknownCannotCancel() {

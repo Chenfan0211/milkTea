@@ -928,7 +928,7 @@ public class PaymentService {
      * 微信忽略该参数，走原方法。这样避免在 {@code PaymentGateway}
      * 接口上新增通用参数（会污染所有实现）。
      */
-    private WxPayPrepayResult prepayWithIp(PaymentGateway gateway, String orderNo, long amountFen,
+    public static WxPayPrepayResult prepayWithIp(PaymentGateway gateway, String orderNo, long amountFen,
                                            String payerOpenid, String description,
                                            LocalDateTime deadline, String clientIp) {
         if (gateway instanceof com.wuling.trade.pay.yeepay.YeepayPaymentGateway yeepay) {
