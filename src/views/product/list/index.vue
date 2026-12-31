@@ -1,10 +1,11 @@
 <script setup lang="ts">
-import { h, ref } from 'vue';
+import { h, onMounted, ref } from 'vue';
 import AdminListPage from '@/views/_shared/AdminListPage.vue';
 import type { AdminListConfig, SearchField, RowAction, FormField } from '@/views/_shared/types';
 import type { DataTableColumns } from 'naive-ui';
 import { NImage } from 'naive-ui';
 import { useAdminStore } from '@/store/modules/admin';
+import { fetchSubjectsByType } from '@/service/api/crud';
 import { formatFen, renderTag, statusMap } from '@/views/_shared/render';
 import { ADMIN_IMAGE_FALLBACK, useAdminImageUrl } from '@/views/_shared/use-admin-image-url';
 import SpecGroupsEditor from './SpecGroupsEditor.vue';
@@ -16,6 +17,18 @@ defineOptions({
 const store = useAdminStore();
 const adminImageUrl = useAdminImageUrl();
 const listRef = ref<InstanceType<typeof AdminListPage> | null>(null);
+const supplierOptions = ref<{ label: string; value: string }[]>([]);
+
+onMounted(async () => {
+  try {
+    const subjects = await fetchSubjectsByType('SUPPLIER');
+    supplierOptions.value = subjects
+      .map(subject => ({ label: subject.name || subject.code, value: String(subject.id ?? '') }))
+      .filter(option => /^[1-9]\d*$/.test(option.value));
+  } catch (error: any) {
+    window.$message?.error(error?.message || '供应商加载失败');
+  }
+});
 
 // 规格编辑弹窗
 const specVisible = ref(false);
@@ -102,6 +115,12 @@ const columns: DataTableColumns<any> = [
   { title: '商品编码', key: 'code', width: 110 },
   { title: '名称', key: 'name', minWidth: 110 },
   { title: '分类', key: 'category', width: 90 },
+  {
+    title: '供应商',
+    key: 'supplierName',
+    minWidth: 110,
+    render: (row: any) => row.supplierName || (row.supplierSubjectId ? '主体待核对' : '待绑定供应商')
+  },
   {
     title: '排序号',
     key: 'sort',
@@ -208,6 +227,13 @@ const formFields: FormField[] = [
     // type 做 trim + 大写归一：库中存在大小写/空格差异时，严格 === 'CATEGORY' 会把选项全过滤掉
     options: () => categoryOptions(),
     rules: [{ required: true, message: '请选择商品分类', trigger: ['change', 'blur'] }]
+  },
+  {
+    key: 'supplierSubjectId',
+    label: '商品供应商',
+    type: 'select',
+    options: () => supplierOptions.value,
+    placeholder: '请选择供应商，新上架商品必填'
   },
   { key: 'originalPrice', label: '原价(元)', type: 'number', rules: [requiredRule] },
   {
@@ -334,6 +360,7 @@ const config: AdminListConfig = {
         row.categoryId != null
           ? Number(row.categoryId)
           : (categoryOptions().find((o: any) => o.label === row.category)?.value ?? null),
+      supplierSubjectId: row.supplierSubjectId == null ? null : String(row.supplierSubjectId),
       // 后端返回的是门店名称数组，表单需要 id 列表
       stores: (row.stores || [])
         .map((name: string) => store.subjects.find((s: any) => s.type === 'store' && s.name === name)?.id)

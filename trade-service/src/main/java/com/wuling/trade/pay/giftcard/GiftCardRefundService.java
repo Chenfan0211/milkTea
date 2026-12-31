@@ -10,184 +10,259 @@ import com.wuling.trade.service.PaymentGateway;
 import com.wuling.trade.service.PaymentGatewayResolver;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.util.StringUtils;
 
-/** 礼品卡退款编排服务。 */
+import java.util.List;
+import java.util.Objects;
+
+/** 礼品卡退款按原收款通道执行，营销域维护退款和礼品卡状态。 */
 @Service
 public class GiftCardRefundService {
 
     private static final Logger log = LoggerFactory.getLogger(GiftCardRefundService.class);
+    private static final List<String> PAID_STATUSES = List.of("PAID", "REFUNDING", "REFUNDED");
 
     private final GiftCardOrderPort orderPort;
     private final PaymentGatewayResolver gatewayResolver;
     private final PaymentMapper paymentMapper;
     private final AlertChannel alertChannel;
+    private final TransactionTemplate transactions;
+    private long afterId;
 
     public GiftCardRefundService(GiftCardOrderPort orderPort,
                                  PaymentGatewayResolver gatewayResolver,
                                  PaymentMapper paymentMapper,
-                                 AlertChannel alertChannel) {
+                                 AlertChannel alertChannel,
+                                 PlatformTransactionManager manager) {
         this.orderPort = orderPort;
         this.gatewayResolver = gatewayResolver;
         this.paymentMapper = paymentMapper;
         this.alertChannel = alertChannel;
+        this.transactions = new TransactionTemplate(manager);
+        transactions.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
     }
 
-    /** 发起礼品卡退款。 */
+    private record Submission(Payment payment, PaymentGateway gateway, GiftCardRefundResult refund) {}
+
+    /** 原退款号及本地退款状态先持久化，再发起渠道退款；超时只查原号。 */
     public GiftCardRefundResult refund(String orderNo, Long userId, String reason) {
-        if (!StringUtils.hasText(orderNo)) {
-            throw new BusinessException(ResultCode.BAD_REQUEST, "订单号不能为空");
-        }
-        GiftCardOrderPort.GiftCardOrderView order = orderPort.findByOrderNo(orderNo);
-        if (order == null) {
-            throw new BusinessException(ResultCode.NOT_FOUND, "礼品卡订单不存在");
-        }
-        if (userId == null || !userId.equals(order.getUserId())) {
-            throw new BusinessException(ResultCode.FORBIDDEN, "无权操作该礼品卡订单");
-        }
-        if (!"PAID".equalsIgnoreCase(order.getPayStatus())
-                || !"PAID".equalsIgnoreCase(order.getStatus())
-                || !"UNVERIFIED".equalsIgnoreCase(order.getVerifyStatus())) {
-            throw new BusinessException(ResultCode.BAD_REQUEST, "当前订单状态不可退款");
-        }
-        if (!StringUtils.hasText(order.getTransactionId())) {
-            throw new BusinessException(ResultCode.BAD_REQUEST, "订单缺少真实支付流水，请转人工处理");
-        }
-        if (order.getTransactionId().startsWith("DEMO-")) {
-            throw new BusinessException(ResultCode.BAD_REQUEST, "历史模拟支付订单请转人工退款");
-        }
-        if (order.getAmount() == null || order.getAmount() <= 0) {
-            throw new BusinessException(ResultCode.BAD_REQUEST, "订单退款金额异常");
-        }
-        // 只有真实支付链路才会落 GIFT_CARD 支付记录；缺记录说明历史数据或链路异常，
-        // 此时不允许继续发起退款，避免订单进入退款中但后台无支付证据。
-        requireGiftCardPayment(order);
-
-        GiftCardRefundResult refund = orderPort.refundBegin(orderNo, reason);
-        if (refund == null || !StringUtils.hasText(refund.refundNo())) {
-            throw new BusinessException(ResultCode.ERROR, "礼品卡退款受理失败，请稍后重试");
-        }
-        updatePaymentStatus(orderNo, "REFUNDING", "REFUNDING");
-
-        if (gatewayResolver.isMockChannel()) {
-            // mock 环境没有微信退款回调；立即走同一套成功状态机，便于开发验收。
-            orderPort.refundConfirm(orderNo, refund.refundNo(), null);
-            updatePaymentStatus(orderNo, "REFUNDED", "REFUND");
-            return new GiftCardRefundResult(
-                    refund.refundNo(), refund.amount(), "SUCCESS");
+        if (!StringUtils.hasText(orderNo)) throw bad("订单号不能为空");
+        Submission submission = transactions.execute(status -> prepare(orderNo, userId, reason));
+        GiftCardRefundResult refund = submission.refund();
+        Payment payment = submission.payment();
+        if ("MOCK".equalsIgnoreCase(payment.getChannel())) {
+            finishRejectedOrMock(orderNo, refund.refundNo(), true, null);
+            return new GiftCardRefundResult(refund.refundNo(), refund.amount(), "SUCCESS");
         }
 
-        PaymentGateway.RefundApplyResult gatewayResult;
+        PaymentGateway.RefundApplyResult result;
         try {
-            gatewayResult = gatewayResolver.active().refund(
-                    orderNo, refund.refundNo(), refund.amount(), reason);
+            // 礼品卡直接结算平台，整单原路退款，不传经营方分账归集明细。
+            result = submission.gateway().refund(orderNo, refund.refundNo(), refund.amount(), reason);
         } catch (RuntimeException e) {
-            // 抛异常、网络超时等情况无法判断微信是否已经受理退款。此时必须保留 REFUNDING，
-            // 否则订单恢复 PAID 后可能被核销，而微信侧实际已经退款，形成资损。
-            String detail = "微信退款受理结果未知，订单保持退款中并等待人工查询。refundNo="
-                    + refund.refundNo() + "，error=" + e.getClass().getSimpleName()
-                    + ": " + e.getMessage();
-            log.error("礼品卡退款受理结果未知 orderNo={} refundNo={} err={}",
-                    orderNo, refund.refundNo(), e.getMessage(), e);
-            alertChannel.send(AlertChannel.Level.CRITICAL,
-                    "礼品卡退款受理结果未知", detail, orderNo);
-            throw new BusinessException(ResultCode.ERROR,
-                    "退款受理结果未知，请稍后查询订单状态再重试");
+            log.warn("礼品卡退款受理结果未知 orderNo={} refundNo={}", orderNo, refund.refundNo());
+            throw unknown(orderNo, refund.refundNo());
         }
-        if (gatewayResult == null || gatewayResult.unknown()) {
-            // 共享网关将超时/5xx/无法确认的响应显式标记为 unknown；空响应同样不能证明未退款。
-            String detail = "微信退款受理结果未知，订单保持退款中，请按原退款号查询。refundNo="
-                    + refund.refundNo();
-            log.warn("礼品卡退款响应未知 orderNo={} refundNo={}", orderNo, refund.refundNo());
-            alertChannel.send(AlertChannel.Level.CRITICAL, "礼品卡退款受理结果未知", detail, orderNo);
-            throw new BusinessException(ResultCode.ERROR,
-                    "退款受理结果未知，请稍后查询订单状态再重试");
-        }
-        if (!gatewayResult.accepted()) {
-            String failReason = !StringUtils.hasText(gatewayResult.failReason())
-                    ? "支付通道未受理退款"
-                    : gatewayResult.failReason();
-            orderPort.refundFail(orderNo, refund.refundNo(), failReason);
-            updatePaymentStatus(orderNo, "PAID", "SUCCESS");
-            throw new BusinessException(ResultCode.ERROR, "微信退款发起失败：" + failReason);
+        if (result == null || result.unknown()) throw unknown(orderNo, refund.refundNo());
+        if (!result.accepted()) {
+            String reasonText = StringUtils.hasText(result.failReason()) ? result.failReason() : "支付通道未受理退款";
+            if ("YEEPAY".equalsIgnoreCase(payment.getChannel())) {
+                // 易宝同步拒绝不能释放原退款号，待原号查单证明最终失败后方可恢复。
+                log.warn("易宝礼品卡退款受理拒绝，保留原号待核证 orderNo={} refundNo={}", orderNo, refund.refundNo());
+                throw unknown(orderNo, refund.refundNo());
+            }
+            finishRejectedOrMock(orderNo, refund.refundNo(), false, reasonText);
+            throw new BusinessException(ResultCode.ERROR, "退款发起失败：" + reasonText);
         }
         return refund;
     }
 
-    /** 同步微信退款通知终态到 marketing 订单状态机。 */
+    private Submission prepare(String orderNo, Long userId, String reason) {
+        GiftCardOrderPort.GiftCardOrderView order = requireOrder(orderNo);
+        if (userId == null || !userId.equals(order.getUserId()))
+            throw new BusinessException(ResultCode.FORBIDDEN, "无权操作该礼品卡订单");
+        Payment payment = requirePayment(order);
+        // 与通知及定时查单使用同一支付行锁，防止旧退款失败将新退款恢复为可用。
+        order = requireOrder(orderNo);
+        if (!"PAID".equals(order.getPayStatus()) || !"PAID".equals(order.getStatus())
+                || !"UNVERIFIED".equals(order.getVerifyStatus()) || !"PAID".equals(payment.getStandardStatus()))
+            throw bad("当前订单状态不可退款");
+        checkPaymentIdentity(payment, order);
+        PaymentGateway gateway = originalGateway(payment);
+        GiftCardRefundResult refund = orderPort.refundBegin(orderNo, reason);
+        if (refund == null || !isRefund(refund.refundNo()) || !payment.getAmount().equals(refund.amount())
+                || !"REFUNDING".equals(refund.status())) throw bad("礼品卡退款受理信息与原支付不一致");
+        updatePaymentStatus(payment, "REFUNDING", "REFUNDING");
+        return new Submission(payment, gateway, refund);
+    }
+
+    /** 微信原有回调入口；与易宝一样，通知仅用于唤醒渠道查证。 */
     public void onRefundResult(String orderNo, String refundNo, boolean success,
                                String wxRefundId, String failReason) {
-        if (!StringUtils.hasText(orderNo) || !StringUtils.hasText(refundNo)) {
-            throw new BusinessException(ResultCode.BAD_REQUEST, "退款回调缺少订单号或退款单号");
-        }
-        if (success) {
-            orderPort.refundConfirm(orderNo, refundNo, wxRefundId);
-            updatePaymentStatus(orderNo, "REFUNDED", "REFUND");
-        } else {
-            orderPort.refundFail(orderNo, refundNo,
-                    StringUtils.hasText(failReason) ? failReason : "微信退款失败");
-            updatePaymentStatus(orderNo, "PAID", "SUCCESS");
+        reconcileRefundNotification(orderNo, refundNo, "WXPAY", success ? wxRefundId : null);
+    }
+
+    public void reconcileRefundNotification(String orderNo, String refundNo, String channel, String providerRefundNo) {
+        if (!StringUtils.hasText(orderNo) || !orderNo.startsWith("GC") || !isRefund(refundNo))
+            throw bad("退款回调缺少匹配的礼品卡订单号或退款单号");
+        transactions.executeWithoutResult(status -> reconcile(orderNo, refundNo, channel, providerRefundNo, true));
+    }
+
+    /** 营销域原退款记录是恢复依据；扫描只会查单，不会再次发送退款。 */
+    @Scheduled(cron = "${app.gift-card.refund-reconcile-cron:35 */1 * * * ?}")
+    public synchronized void reconcileRefunds() {
+        try {
+            var refunds = orderPort.refundsToReconcile(afterId);
+            if (refunds.isEmpty()) {
+                afterId = 0;
+                return;
+            }
+            for (var refund : refunds) {
+                afterId = refund.id();
+                try {
+                    transactions.executeWithoutResult(status -> reconcile(refund.orderNo(), refund.refundNo(), null, null, false));
+                } catch (RuntimeException e) {
+                    log.warn("礼品卡退款原号待核证 refundNo={}", refund.refundNo());
+                }
+            }
+        } catch (RuntimeException e) {
+            log.warn("礼品卡退款扫描暂不可用");
         }
     }
 
-    private Payment requireGiftCardPayment(GiftCardOrderPort.GiftCardOrderView order) {
-        Payment payment = findGiftCardPayment(order.getOrderNo());
-        if (payment == null || payment.getId() == null) {
-            throw new BusinessException(ResultCode.BAD_REQUEST,
-                    "缺少礼品卡支付记录，请转人工处理");
+    private void reconcile(String orderNo, String refundNo, String notificationChannel, String providerRefundNo, boolean notified) {
+        GiftCardOrderPort.GiftCardOrderView order = requireOrder(orderNo);
+        Payment payment = requirePayment(order);
+        order = requireOrder(orderNo);
+        checkPaymentIdentity(payment, order);
+        if (notified && (notificationChannel == null || !notificationChannel.equalsIgnoreCase(payment.getChannel()))) throw bad("退款通知与原支付渠道不一致");
+        var refund = requireRefund(payment, refundNo);
+        if ("SUCCESS".equals(refund.status()) && "REFUNDED".equals(payment.getStandardStatus())) return;
+        if (!notified && "FAILED".equals(refund.status()) && !"REFUNDING".equals(payment.getStandardStatus())) return;
+        if (!notified && !refund.latest() && !"REFUNDING".equals(refund.status())) return;
+
+        PaymentGateway gateway = originalGateway(payment);
+        if ("MOCK".equalsIgnoreCase(payment.getChannel())) return;
+        String verified = gateway.queryRefundVerifiedAmounts(orderNo, refundNo, refund.amount(), payment.getAmount());
+        if ("SUCCESS".equalsIgnoreCase(verified)) {
+            if (!refund.latest() || ("REFUNDED".equals(payment.getStandardStatus()) && !"SUCCESS".equals(refund.status()))) {
+                alertChannel.send(AlertChannel.Level.CRITICAL, "礼品卡退款原号终态冲突", "原退款成功且存在另一退款记录，需对账核查。refundNo=" + refundNo, orderNo);
+            }
+            if (!"SUCCESS".equals(refund.status())) orderPort.refundConfirm(orderNo, refundNo, providerRefundNo);
+            updatePaymentStatus(payment, "REFUNDED", "REFUND");
+        } else if (List.of("FAIL", "FAILED", "CLOSED").stream().anyMatch(state -> state.equalsIgnoreCase(verified))) {
+            // ABNORMAL、未知及未找到均不能证明原退款已最终失败。
+            if (!refund.latest() || "SUCCESS".equals(refund.status()) || "REFUNDED".equals(payment.getStandardStatus())) return;
+            if (!"FAILED".equals(refund.status())) orderPort.refundFail(orderNo, refundNo, "原渠道退款终态：" + verified);
+            updatePaymentStatus(payment, "PAID", "SUCCESS");
         }
-        if (!"PAID".equalsIgnoreCase(payment.getStandardStatus())) {
-            throw new BusinessException(ResultCode.BAD_REQUEST,
-                    "礼品卡支付记录不是已支付状态，请转人工处理");
-        }
-        if (payment.getAmount() == null || !payment.getAmount().equals(order.getAmount())) {
-            throw new BusinessException(ResultCode.BAD_REQUEST,
-                    "礼品卡支付记录金额与订单不一致，请转人工处理");
-        }
-        if (!StringUtils.hasText(payment.getTransactionId())
-                || !payment.getTransactionId().equals(order.getTransactionId())) {
-            throw new BusinessException(ResultCode.BAD_REQUEST,
-                    "礼品卡支付流水与订单不一致，请转人工处理");
-        }
+    }
+
+    private void finishRejectedOrMock(String orderNo, String refundNo, boolean success, String reason) {
+        transactions.executeWithoutResult(status -> {
+            Payment payment = requirePayment(requireOrder(orderNo));
+            var refund = requireRefund(payment, refundNo);
+            if (!refund.latest() || !"REFUNDING".equals(refund.status()) || !"REFUNDING".equals(payment.getStandardStatus())) return;
+            if (success) orderPort.refundConfirm(orderNo, refundNo, null);
+            else orderPort.refundFail(orderNo, refundNo, reason);
+            updatePaymentStatus(payment, success ? "REFUNDED" : "PAID", success ? "REFUND" : "SUCCESS");
+        });
+    }
+
+    private GiftCardOrderPort.RefundView requireRefund(Payment payment, String refundNo) {
+        var refund = orderPort.findRefund(payment.getOrderNo(), refundNo);
+        if (refund == null || !payment.getOrderNo().equals(refund.orderNo()) || !refundNo.equals(refund.refundNo())
+                || !payment.getAmount().equals(refund.amount()) || !List.of("REFUNDING", "FAILED", "SUCCESS").contains(refund.status()))
+            throw bad("礼品卡退款号、金额或原订单证据不一致");
+        return refund;
+    }
+
+    private GiftCardOrderPort.GiftCardOrderView requireOrder(String orderNo) {
+        var order = orderPort.findByOrderNo(orderNo);
+        if (order == null) throw new BusinessException(ResultCode.NOT_FOUND, "礼品卡订单不存在");
+        if (!orderNo.equals(order.getOrderNo()) || order.getAmount() == null || order.getAmount() <= 0
+                || !StringUtils.hasText(order.getTransactionId()) || order.getTransactionId().startsWith("DEMO-"))
+            throw bad("礼品卡原订单金额或真实支付流水未核证");
+        return order;
+    }
+
+    private Payment requirePayment(GiftCardOrderPort.GiftCardOrderView order) {
+        List<Payment> rows = paymentMapper.selectList(new LambdaQueryWrapper<Payment>()
+                .eq(Payment::getBizType, Payment.BIZ_GIFT_CARD).eq(Payment::getOrderNo, order.getOrderNo())
+                .in(Payment::getStandardStatus, PAID_STATUSES).last("limit 2 for update"));
+        if (rows.size() != 1 || rows.get(0).getId() == null) throw bad("缺少唯一礼品卡原支付记录，请转人工处理");
+        Payment payment = rows.get(0);
+        checkPaymentIdentity(payment, order);
         return payment;
     }
 
-    /**
-     * 同步 payment 表的支付/退款状态。
-     *
-     * <p>成功和失败回调都可能重复到达；这里用状态条件更新，防止迟到的失败回调把
-     * 已退款记录重新改回已支付。payment 记录缺失时只记日志，不阻断微信退款终态落库。
-     */
-    private void updatePaymentStatus(String orderNo, String standardStatus, String thirdStatus) {
-        Payment update = new Payment();
-        update.setStandardStatus(standardStatus);
-        update.setThirdStatus(thirdStatus);
-
-        LambdaQueryWrapper<Payment> wrapper = new LambdaQueryWrapper<Payment>()
-                .eq(Payment::getBizType, Payment.BIZ_GIFT_CARD)
-                .eq(Payment::getOrderNo, orderNo);
-        if ("REFUNDING".equalsIgnoreCase(standardStatus)) {
-            // 退款只能从「已支付」进入处理中。
-            wrapper.eq(Payment::getStandardStatus, "PAID");
-        } else if ("REFUNDED".equalsIgnoreCase(standardStatus)) {
-            // 退款成功可以修正未落地的退款中状态，但不能被重复回调改坏。
-            wrapper.ne(Payment::getStandardStatus, "REFUNDED");
-        } else if ("PAID".equalsIgnoreCase(standardStatus)) {
-            // 只有退款中的记录才允许被失败回调恢复为已支付；已退款记录不回退。
-            wrapper.eq(Payment::getStandardStatus, "REFUNDING");
-        }
-        int affected = paymentMapper.update(update, wrapper);
-        if (affected == 0) {
-            log.info("礼品卡支付状态同步为幂等跳过 orderNo={} status={}", orderNo, standardStatus);
-        }
+    private void checkPaymentIdentity(Payment payment, GiftCardOrderPort.GiftCardOrderView order) {
+        if (!Payment.BIZ_GIFT_CARD.equals(payment.getBizType()) || !order.getOrderNo().equals(payment.getOrderNo())
+                || !Objects.equals(payment.getAmount(), order.getAmount()) || !order.getTransactionId().equals(payment.getTransactionId())
+                || !PAID_STATUSES.contains(payment.getStandardStatus()))
+            throw bad("礼品卡支付记录与原订单不一致，请转人工处理");
     }
 
-    private Payment findGiftCardPayment(String orderNo) {
-        return paymentMapper.selectOne(new LambdaQueryWrapper<Payment>()
-                .eq(Payment::getBizType, Payment.BIZ_GIFT_CARD)
-                .eq(Payment::getOrderNo, orderNo)
-                .orderByDesc(Payment::getId)
-                .last("limit 1"));
+    private PaymentGateway originalGateway(Payment payment) {
+        String channel = payment.getChannel();
+        if (channel == null || !List.of("WXPAY", "YEEPAY", "MOCK").contains(channel)) throw bad("礼品卡原支付渠道待核证");
+        PaymentGateway gateway;
+        try {
+            gateway = gatewayResolver.forPayment(payment);
+        } catch (IllegalStateException e) {
+            throw bad("礼品卡原支付通道或商户不一致，请转人工核查");
+        }
+        if (gateway == null || !channel.equalsIgnoreCase(gateway.channel())) throw bad("礼品卡原支付渠道不可用");
+        if ("MOCK".equals(channel)) {
+            if (!gatewayResolver.isMockChannel()) throw bad("历史模拟支付订单请转人工退款");
+            return gateway;
+        }
+        String merchant = gateway.fundMerchantNo();
+        if (!StringUtils.hasText(merchant)) throw bad("礼品卡原收款商户待核证");
+        if (StringUtils.hasText(payment.getFundMerchantNo())) {
+            if (!merchant.equals(payment.getFundMerchantNo())) throw bad("礼品卡原收款商户不一致");
+        } else {
+            // 老微信订单没有持久化商编；必须由原真实查单证据确认，绝不能猜测当前商编。
+            if (!"WXPAY".equals(channel)) throw bad("礼品卡原收款商户未记录，请转人工核对");
+            var original = gateway.queryOrder(payment.getOrderNo());
+            if (original == null || !payment.getOrderNo().equals(original.outTradeNo()) || !merchant.equals(original.mchId())
+                    || !payment.getTransactionId().equals(original.transactionId()) || !payment.getAmount().equals(original.totalAmount())
+                    || !"CNY".equals(original.currency()) || !("SUCCESS".equals(original.tradeState()) || "REFUND".equals(original.tradeState())))
+                throw bad("历史礼品卡原支付商编未核证，请转人工处理");
+            Payment patch = new Payment();
+            patch.setFundMerchantNo(merchant);
+            if (paymentMapper.update(patch, new LambdaQueryWrapper<Payment>().eq(Payment::getId, payment.getId())
+                    .and(w -> w.isNull(Payment::getFundMerchantNo).or().eq(Payment::getFundMerchantNo, ""))) != 1)
+                throw bad("礼品卡原商户证据保存失败，请稍后重试");
+            payment.setFundMerchantNo(merchant);
+        }
+        return gateway;
     }
+
+    private void updatePaymentStatus(Payment payment, String standardStatus, String thirdStatus) {
+        if (standardStatus.equals(payment.getStandardStatus())) return;
+        if ("REFUNDED".equals(payment.getStandardStatus()) || ("PAID".equals(standardStatus) && !"REFUNDING".equals(payment.getStandardStatus()))) return;
+        Payment patch = new Payment();
+        patch.setStandardStatus(standardStatus);
+        patch.setThirdStatus(thirdStatus);
+        if (paymentMapper.update(patch, new LambdaQueryWrapper<Payment>().eq(Payment::getId, payment.getId())
+                .eq(Payment::getStandardStatus, payment.getStandardStatus())) != 1)
+            throw new BusinessException(ResultCode.ERROR, "礼品卡支付状态同步待核对");
+        payment.setStandardStatus(standardStatus);
+        payment.setThirdStatus(thirdStatus);
+    }
+
+    private BusinessException unknown(String orderNo, String refundNo) {
+        alertChannel.send(AlertChannel.Level.CRITICAL, "礼品卡退款受理结果未知", "原退款号保持退款中，待渠道核证。refundNo=" + refundNo, orderNo);
+        return new BusinessException(ResultCode.ERROR, "退款受理结果未知，请稍后查询订单状态再重试");
+    }
+
+    static boolean isRefund(String refundNo) { return refundNo != null && refundNo.startsWith("GR"); }
+
+    private BusinessException bad(String message) { return new BusinessException(ResultCode.BAD_REQUEST, message); }
 }

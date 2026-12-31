@@ -12,6 +12,7 @@ import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.util.HashMap;
@@ -78,6 +79,24 @@ public class GiftCardInternalController {
         String reason = body == null ? null : asString(body.get("reason"));
         GiftCardRefund refund = giftCardService.refundBegin(orderNo, reason);
         return refundBody(refund);
+    }
+
+    @GetMapping("/{orderNo}/refunds/{refundNo}")
+    public Map<String, Object> refund(@PathVariable String orderNo, @PathVariable String refundNo) {
+        GiftCardRefund refund = giftCardService.requireRefund(orderNo, refundNo);
+        Map<String, Object> view = refundBody(refund);
+        view.put("id", refund.getId());
+        view.put("latest", giftCardService.isLatestRefund(refund));
+        return view;
+    }
+
+    @GetMapping("/refunds/reconcile")
+    public Map<String, Object> refundsToReconcile(@RequestParam(defaultValue = "0") long afterId) {
+        return Map.of("items", giftCardService.refundsToReconcile(afterId).stream().map(refund -> {
+            Map<String, Object> view = refundBody(refund);
+            view.put("id", refund.getId());
+            return view;
+        }).toList());
     }
 
     @PostMapping("/{orderNo}/refund-confirm")

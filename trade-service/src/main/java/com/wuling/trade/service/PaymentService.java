@@ -57,7 +57,7 @@ import java.util.concurrent.ThreadLocalRandom;
 @Service
 public class PaymentService {
     private com.wuling.trade.pay.promotion.PromotionPaymentService promotionPayments;
-    private org.springframework.transaction.support.TransactionTemplate storedValueReservation;
+    private org.springframework.transaction.support.TransactionTemplate paymentReservation;
 
     @org.springframework.beans.factory.annotation.Autowired
     void setPromotionPayments(com.wuling.trade.pay.promotion.PromotionPaymentService service) {
@@ -65,9 +65,9 @@ public class PaymentService {
     }
 
     @Autowired
-    void setStoredValueTransactionManager(org.springframework.transaction.PlatformTransactionManager manager) {
-        storedValueReservation = new org.springframework.transaction.support.TransactionTemplate(manager);
-        storedValueReservation.setPropagationBehavior(org.springframework.transaction.TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+    void setPaymentTransactionManager(org.springframework.transaction.PlatformTransactionManager manager) {
+        paymentReservation = new org.springframework.transaction.support.TransactionTemplate(manager);
+        paymentReservation.setPropagationBehavior(org.springframework.transaction.TransactionDefinition.PROPAGATION_REQUIRES_NEW);
     }
 
     private static final Logger log = LoggerFactory.getLogger(PaymentService.class);
@@ -348,7 +348,7 @@ public class PaymentService {
     public WxPayPrepayResult prepayStoredValue(String orderNo, long amountFen,
                                                String payerOpenid, String description) {
         // 先独立提交固定支付号与收款渠道；即使预支付请求超时，后续回调仍可核对原记录。
-        storedValueReservation.executeWithoutResult(status -> {
+        paymentReservation.executeWithoutResult(status -> {
             Payment previous = storedValuePayment(orderNo, true);
             if (previous == null) {
                 Payment reserved = new Payment();
@@ -391,41 +391,72 @@ public class PaymentService {
     }
 
     /**
-     * 礼品卡微信 JSAPI 下单。
+     * 礼品卡小程序预支付。
      *
      * <p>订单归属、状态、金额和 openid 均由 {@code GiftCardPayController} 在服务端校验；
-     * 本方法只负责向微信下单并落一条 GIFT_CARD 支付记录。订单仍是待支付，直到回调到账。
+     * 外部请求前先保存原渠道、商编及金额；后续预支付和回调都与同一支付记录核对。
      */
     @Transactional(rollbackFor = Exception.class)
     public WxPayPrepayResult prepayGiftCard(String orderNo, long amountFen,
                                             String payerOpenid, String description,
                                             LocalDateTime expireTime) {
-        String channel = gatewayResolver.activeChannel();
-        WxPayPrepayResult result = gatewayResolver.active()
-                .prepayForMiniApp(orderNo, amountFen, payerOpenid, description, expireTime);
-        if (result == null) {
-            throw new BusinessException(ResultCode.BAD_REQUEST,
-                    "当前支付通道不支持小程序支付: " + channel);
+        return prepayGiftCard(orderNo, amountFen, payerOpenid, description, expireTime, null);
+    }
+
+    @Transactional(rollbackFor = Exception.class)
+    public WxPayPrepayResult prepayGiftCard(String orderNo, long amountFen,
+                                           String payerOpenid, String description,
+                                           LocalDateTime expireTime, String clientIp) {
+        paymentReservation.executeWithoutResult(status -> {
+            if (findGiftCardPayment(orderNo, true) != null) return;
+            PaymentGateway gateway = gatewayResolver.forCollect();
+            if (!("WXPAY".equals(gateway.channel()) || "YEEPAY".equals(gateway.channel()))
+                    || !StringUtils.hasText(gateway.fundMerchantNo())) {
+                throw new BusinessException(ResultCode.BAD_REQUEST, "礼品卡原收款渠道或商编未配置");
+            }
+            reserveGiftCardPayment(newGiftCardPayment(orderNo, amountFen, payerOpenid, gateway.channel(), gateway.fundMerchantNo()));
+        });
+
+        Payment payment = findGiftCardPayment(orderNo, true);
+        if (payment == null || !"PAYING".equals(payment.getStandardStatus())
+                || !java.util.Objects.equals(payerOpenid, payment.getPayerOpenid())) {
+            throw new BusinessException(ResultCode.BAD_REQUEST, "礼品卡原支付状态或付款身份不一致");
+        }
+        PaymentGateway gateway = gatewayResolver.forPayment(payment);
+        validateGiftCardPayment(payment, orderNo, amountFen, payerOpenid, gateway.channel(), null);
+        PaymentGateway.PaymentQueryResult query = gateway.queryOrder(orderNo);
+        if (query != null) {
+            validateGiftCardQuery(payment, gateway, query);
+            if (WxPayStatusMapper.isSuccess(query.tradeState())) {
+                settleGiftCard(payment, orderNo, query.transactionId(), query.totalAmount(), query.payerOpenid(), gateway.channel(), query.mchId());
+                return null;
+            }
+            if ("CLOSED".equalsIgnoreCase(query.tradeState()) || "REVOKED".equalsIgnoreCase(query.tradeState())) {
+                throw new BusinessException(ResultCode.BAD_REQUEST, "礼品卡原支付订单已关闭，请重新下单");
+            }
+        } else if (!StringUtils.hasText(payment.getFundMerchantNo())) {
+            // 历史支付商编为空时只能通过原渠道查单核证，不能改用当前商编发起新交易。
+            throw new BusinessException(ResultCode.BAD_REQUEST, "礼品卡原收款商编尚未核证");
         }
 
-        Payment payment = findGiftCardPayment(orderNo);
-        boolean existingPayment = payment != null;
-        if (!existingPayment) {
-            payment = new Payment();
-            payment.setPaymentNo(giftCardPaymentNo(orderNo));
+        WxPayPrepayResult result = prepayWithIp(gateway, orderNo, amountFen, payerOpenid, description, expireTime, clientIp);
+        if (result == null) {
+            throw new BusinessException(ResultCode.BAD_REQUEST,
+                    "当前支付通道不支持小程序支付: " + gateway.channel());
         }
-        payment.setOrderId(null);
-        payment.setOrderNo(orderNo);
-        payment.setBizType(Payment.BIZ_GIFT_CARD);
-        payment.setBizNo(orderNo);
-        payment.setAmount(amountFen);
-        payment.setChannel(channel);
-        payment.setThirdStatus("PENDING");
-        payment.setStandardStatus("PAYING");
         payment.setPrepayId(result.getPrepayId());
-        payment.setPayerOpenid(payerOpenid);
-        saveGiftCardPayment(payment, existingPayment);
+        paymentMapper.updateById(payment);
         return result;
+    }
+
+    /** 已经存在的礼品卡支付记录必须继续使用原通道。 */
+    public String giftCardPaymentChannel(String orderNo) {
+        Payment payment = findGiftCardPayment(orderNo, false);
+        if (payment == null) return null;
+        if (!StringUtils.hasText(payment.getChannel())) {
+            throw new BusinessException(ResultCode.BAD_REQUEST, "礼品卡原收款通道尚未核证");
+        }
+        return payment.getChannel();
     }
 
     /**
@@ -467,17 +498,29 @@ public class PaymentService {
         String orderNo = transaction.getOutTradeNo();
         String transactionId = transaction.getTransactionId();
         Long callbackAmount = transaction.getTotalAmount();
-        if (!StringUtils.hasText(transactionId)) {
-            rejectGiftCardCallback(orderNo, transactionId, callbackAmount,
-                    "回调缺少微信交易号");
+        if (!StringUtils.hasText(transactionId) || callbackAmount == null || callbackAmount <= 0
+                || (StringUtils.hasText(transaction.getTradeState()) && !WxPayStatusMapper.isSuccess(transaction.getTradeState()))
+                || (StringUtils.hasText(transaction.getCurrency()) && !"CNY".equals(transaction.getCurrency()))
+                || !StringUtils.hasText(transaction.getMchId())) {
+            rejectGiftCardCallback(orderNo, transactionId, callbackAmount, "礼品卡支付成功事实、金额、币种或原商编缺失");
         }
-        if (callbackAmount == null) {
-            rejectGiftCardCallback(orderNo, transactionId, callbackAmount,
-                    "回调缺少支付金额");
+        Payment payment = findGiftCardPayment(orderNo, true);
+        PaymentGateway gateway = payment == null ? gatewayResolver.forChannel("WXPAY") : gatewayResolver.forPayment(payment);
+        if (!"WXPAY".equals(gateway.channel()) || !transaction.getMchId().equals(gateway.fundMerchantNo())) {
+            rejectGiftCardCallback(orderNo, transactionId, callbackAmount, "礼品卡原支付渠道或商编不一致");
         }
+        settleGiftCard(payment, orderNo, transactionId, callbackAmount, transaction.getPayerOpenid(), "WXPAY", transaction.getMchId());
+    }
 
+    /** 仅处理已核实的三方支付成功事实；营销侧发卡仍为幂等入口。 */
+    private void settleGiftCard(Payment payment, String orderNo, String transactionId, Long callbackAmount,
+                                String payerOpenid, String channel, String merchantNo) {
+        if (!StringUtils.hasText(transactionId) || callbackAmount == null || callbackAmount <= 0
+                || !StringUtils.hasText(merchantNo)) {
+            rejectGiftCardCallback(orderNo, transactionId, callbackAmount, "礼品卡交易号、金额或原商编缺失");
+        }
         GiftCardOrderPort.GiftCardOrderView order = giftCardOrderPort.findByOrderNo(orderNo);
-        if (order == null) {
+        if (order == null || !orderNo.equals(order.getOrderNo())) {
             log.error("礼品卡订单不存在，回调无法入账 orderNo={} 微信交易号={}",
                     orderNo, transactionId);
             throw new BusinessException(ResultCode.BAD_REQUEST, "礼品卡订单不存在: " + orderNo);
@@ -489,24 +532,35 @@ public class PaymentService {
         if (StringUtils.hasText(order.getTransactionId())
                 && !order.getTransactionId().equals(transactionId)) {
             rejectGiftCardCallback(orderNo, transactionId, callbackAmount,
-                    "回调微信交易号与礼品卡订单不一致");
+                    "回调交易号与礼品卡订单不一致");
         }
+
+        if (payment == null) {
+            // 微信历史通知可能早于本地支付记录；先按已验签原交易固定凭证再发卡。
+            if (!"WXPAY".equals(channel)) {
+                rejectGiftCardCallback(orderNo, transactionId, callbackAmount, "缺少原礼品卡支付记录");
+            }
+            payment = reserveGiftCardPayment(newGiftCardPayment(orderNo, callbackAmount, payerOpenid, channel, merchantNo));
+        }
+        validateGiftCardPayment(payment, orderNo, callbackAmount, payerOpenid, channel, transactionId);
+        recordFundMerchant(payment, merchantNo);
 
         boolean refunded = "REFUNDED".equalsIgnoreCase(order.getPayStatus());
         boolean refunding = "REFUNDING".equalsIgnoreCase(order.getRefundStatus());
         boolean alreadyPaid = "PAID".equalsIgnoreCase(order.getPayStatus());
-        if (!refunded && !refunding && !alreadyPaid) {
-            giftCardOrderPort.settle(orderNo, transactionId,
-                    transaction.getPayerOpenid(), callbackAmount);
+        if (!refunded && !refunding && (!alreadyPaid || !StringUtils.hasText(order.getTransactionId()))) {
+            giftCardOrderPort.settle(orderNo, transactionId, payerOpenid, callbackAmount);
         }
 
-        if (refunded) {
-            syncGiftCardPaymentAfterSuccess(transaction, "REFUNDED", "REFUND");
-        } else if (refunding) {
-            syncGiftCardPaymentAfterSuccess(transaction, "REFUNDING", "REFUNDING");
-        } else {
-            syncGiftCardPaymentAfterSuccess(transaction, "PAID", "SUCCESS");
+        String desiredStatus = refunded ? "REFUNDED" : refunding ? "REFUNDING" : "PAID";
+        if (!shouldPreserveRefundStatus(payment.getStandardStatus(), desiredStatus)) {
+            payment.setStandardStatus(desiredStatus);
+            payment.setThirdStatus(refunded ? "REFUND" : refunding ? "REFUNDING" : "SUCCESS");
         }
+        payment.setTransactionId(transactionId);
+        if (StringUtils.hasText(payerOpenid)) payment.setPayerOpenid(payerOpenid);
+        payment.setCallbackTime(LocalDateTime.now());
+        paymentMapper.updateById(payment);
     }
 
     private void rejectGiftCardCallback(String orderNo, String transactionId,
@@ -520,39 +574,26 @@ public class PaymentService {
         throw new BusinessException(ResultCode.BAD_REQUEST, message);
     }
 
-    /**
-     * 以微信支付成功事实同步 trade 侧支付记录。
-     *
-     * <p>重复回调也必须执行本方法，用于修复第一次回调在 marketing 入账后、
-     * payment 更新前中断造成的不一致；退款中/已退款的状态不能被迟到的支付回调回退。
-     */
-    private void syncGiftCardPaymentAfterSuccess(WxPayTransaction transaction,
-                                                 String desiredStandardStatus,
-                                                 String desiredThirdStatus) {
-        String orderNo = transaction.getOutTradeNo();
-        Payment payment = findGiftCardPayment(orderNo);
-        boolean newPayment = payment == null;
-        if (newPayment) {
-            payment = new Payment();
-            payment.setPaymentNo(giftCardPaymentNo(orderNo));
+    private void validateGiftCardPayment(Payment payment, String orderNo, Long amount, String payerOpenid,
+                                        String channel, String transactionId) {
+        if (payment == null || !Payment.BIZ_GIFT_CARD.equals(payment.getBizType())
+                || !orderNo.equals(payment.getOrderNo()) || !java.util.Objects.equals(amount, payment.getAmount())
+                || !channel.equalsIgnoreCase(payment.getChannel())
+                || (StringUtils.hasText(payment.getBizNo()) && !orderNo.equals(payment.getBizNo()))
+                || (StringUtils.hasText(payerOpenid) && StringUtils.hasText(payment.getPayerOpenid()) && !payerOpenid.equals(payment.getPayerOpenid()))
+                || (StringUtils.hasText(transactionId) && StringUtils.hasText(payment.getTransactionId()) && !transactionId.equals(payment.getTransactionId()))) {
+            rejectGiftCardCallback(orderNo, transactionId, amount, "礼品卡原支付单的订单、金额、渠道或付款身份不一致");
         }
+    }
 
-        payment.setOrderNo(orderNo);
-        payment.setBizType(Payment.BIZ_GIFT_CARD);
-        payment.setBizNo(orderNo);
-        payment.setAmount(transaction.getTotalAmount());
-        if (!StringUtils.hasText(payment.getChannel())) {
-            payment.setChannel("WXPAY");
+    /** 核对原渠道查询返回的支付事实，包括真实收款商编。 */
+    private void validateGiftCardQuery(Payment payment, PaymentGateway gateway, PaymentGateway.PaymentQueryResult query) {
+        if (query == null || !"CNY".equals(query.currency()) || !StringUtils.hasText(query.mchId())
+                || !query.mchId().equals(gateway.fundMerchantNo()) || !payment.getOrderNo().equals(query.outTradeNo())) {
+            throw new BusinessException(ResultCode.BAD_REQUEST, "礼品卡原渠道查单身份或币种未核实");
         }
-        if (!shouldPreserveRefundStatus(payment.getStandardStatus(), desiredStandardStatus)) {
-            payment.setStandardStatus(desiredStandardStatus);
-            payment.setThirdStatus(desiredThirdStatus);
-        }
-        payment.setTransactionId(transaction.getTransactionId());
-        payment.setPayerOpenid(transaction.getPayerOpenid());
-        payment.setCallbackTime(LocalDateTime.now());
-
-        saveGiftCardPayment(payment, !newPayment);
+        validateGiftCardPayment(payment, query.outTradeNo(), query.totalAmount(), query.payerOpenid(), gateway.channel(), query.transactionId());
+        recordFundMerchant(payment, query.mchId());
     }
 
     private boolean shouldPreserveRefundStatus(String existingStandardStatus,
@@ -564,12 +605,12 @@ public class PaymentService {
                 && "PAID".equalsIgnoreCase(desiredStandardStatus);
     }
 
-    private Payment findGiftCardPayment(String orderNo) {
+    private Payment findGiftCardPayment(String orderNo, boolean lock) {
         return paymentMapper.selectOne(new LambdaQueryWrapper<Payment>()
                 .eq(Payment::getBizType, Payment.BIZ_GIFT_CARD)
                 .eq(Payment::getOrderNo, orderNo)
                 .orderByDesc(Payment::getId)
-                .last("limit 1"));
+                .last("limit 1" + (lock ? " for update" : "")));
     }
 
     /**
@@ -578,29 +619,32 @@ public class PaymentService {
      * <p>并发预下单时两个请求可能同时查不到支付记录；相同 paymentNo 会命中
      * {@code uk_payment_no}，从而保证只落一条支付记录，而不是产生多条分叉记录。
      */
-    private String giftCardPaymentNo(String orderNo) {
-        return "GCPAY-" + orderNo;
+    private Payment newGiftCardPayment(String orderNo, long amount, String payerOpenid, String channel, String merchantNo) {
+        Payment payment = new Payment();
+        payment.setPaymentNo("GCPAY-" + orderNo);
+        payment.setOrderNo(orderNo);
+        payment.setBizType(Payment.BIZ_GIFT_CARD);
+        payment.setBizNo(orderNo);
+        payment.setAmount(amount);
+        payment.setChannel(channel);
+        payment.setFundMerchantNo(merchantNo);
+        payment.setThirdStatus("PENDING");
+        payment.setStandardStatus("PAYING");
+        payment.setPayerOpenid(payerOpenid);
+        return payment;
     }
 
-    private void saveGiftCardPayment(Payment payment, boolean existingPayment) {
-        if (existingPayment) {
-            paymentMapper.updateById(payment);
-            return;
-        }
+    private Payment reserveGiftCardPayment(Payment payment) {
         try {
             paymentMapper.insert(payment);
+            return payment;
         } catch (DuplicateKeyException duplicateKey) {
-            // 并发请求可能都在首次查询时看不到记录。牺牲一次预支付结果，更新胜出的记录，
-            // 后续回调仍只按 orderNo 定位这一条支付记录。
-            Payment concurrent = paymentMapper.selectOne(new LambdaQueryWrapper<Payment>()
-                    .eq(Payment::getPaymentNo, payment.getPaymentNo())
-                    .eq(Payment::getBizType, Payment.BIZ_GIFT_CARD)
-                    .last("limit 1 for update"));
+            // 采用胜出的原渠道/商编，不得用当前配置或本次请求覆盖它。
+            Payment concurrent = findGiftCardPayment(payment.getOrderNo(), true);
             if (concurrent == null || concurrent.getId() == null) {
                 throw duplicateKey;
             }
-            payment.setId(concurrent.getId());
-            paymentMapper.updateById(payment);
+            return concurrent;
         }
     }
     /**
@@ -707,6 +751,20 @@ public class PaymentService {
         }
         if (com.wuling.trade.pay.promotion.PromotionPaymentService.isOrder(orderNo)) {
             promotionPayments.paidFromGateway(orderNo, transactionId, channelTag);
+            return null;
+        }
+        if (isGiftCardOrder(orderNo)) {
+            Payment payment = findGiftCardPayment(orderNo, true);
+            if (payment == null || !channelTag.equalsIgnoreCase(payment.getChannel())) {
+                throw new BusinessException(ResultCode.BAD_REQUEST, "礼品卡支付与原渠道记录不一致");
+            }
+            PaymentGateway gateway = gatewayResolver.forPayment(payment);
+            PaymentGateway.PaymentQueryResult query = gateway.queryOrder(orderNo);
+            validateGiftCardQuery(payment, gateway, query);
+            if (!WxPayStatusMapper.isSuccess(query.tradeState()) || !transactionId.equals(query.transactionId())) {
+                throw new BusinessException(ResultCode.BAD_REQUEST, "礼品卡渠道查单未确认支付成功或交易流水不一致");
+            }
+            settleGiftCard(payment, orderNo, transactionId, query.totalAmount(), query.payerOpenid(), channelTag, query.mchId());
             return null;
         }
         if (isStoredValueOrder(orderNo)) {
@@ -989,9 +1047,10 @@ public class PaymentService {
         // MySQL 默认 RR 的普通 SELECT 仍可能读到回调提交前的快照；锁定读取得最新支付事实并串行查单回写。
         payment = paymentMapper.selectByIdForUpdate(paymentId);
         if (payment == null) throw new BusinessException(ResultCode.NOT_FOUND,"原支付单不存在");
-        PaymentGateway.PaymentQueryResult result = gatewayResolver.forPayment(payment)
-                .queryOrder(paymentOrderNo(payment));
+        PaymentGateway gateway = gatewayResolver.forPayment(payment);
+        PaymentGateway.PaymentQueryResult result = gateway.queryOrder(paymentOrderNo(payment));
         if (result == null) return payment;
+        if (Payment.BIZ_GIFT_CARD.equals(payment.getBizType())) validateGiftCardQuery(payment, gateway, result);
         return applyQueryResult(payment, result);
     }
 
@@ -1015,6 +1074,8 @@ public class PaymentService {
             transaction.setAppId(result.appId()); transaction.setPayerOpenid(result.payerOpenid());
             if (Payment.BIZ_PROMOTION.equals(payment.getBizType())) {
                 promotionPayments.paid(orderNo,result.transactionId(),result.totalAmount(),payment.getChannel(),result.mchId());
+            } else if (Payment.BIZ_GIFT_CARD.equals(payment.getBizType())) {
+                settleGiftCard(payment, orderNo, result.transactionId(), result.totalAmount(), result.payerOpenid(), payment.getChannel(), result.mchId());
             } else if (Payment.BIZ_STORED_VALUE.equals(payment.getBizType())) {
                 settleStoredValue(orderNo, result.transactionId(), result.totalAmount(), result.payerOpenid(), payment.getChannel(), result.mchId());
             } else if (Payment.BIZ_ORDER.equals(payment.getBizType()) || payment.getOrderId() != null) {

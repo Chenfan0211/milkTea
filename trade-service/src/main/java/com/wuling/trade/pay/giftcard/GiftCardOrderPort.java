@@ -1,5 +1,7 @@
 package com.wuling.trade.pay.giftcard;
 
+import java.util.List;
+
 /**
  * 礼品卡订单支付/退款编排端口。
  *
@@ -42,6 +44,9 @@ public interface GiftCardOrderPort {
         public void setExpireTime(java.time.LocalDateTime expireTime) { this.expireTime = expireTime; }
     }
 
+    /** 营销域持久化的原退款记录。latest 仅用于防止旧失败通知覆盖新退款。 */
+    record RefundView(long id, String orderNo, String refundNo, Long amount, String status, boolean latest) {}
+
     /** 查询礼品卡订单；不存在时返回 null。 */
     GiftCardOrderView findByOrderNo(String orderNo);
 
@@ -50,6 +55,10 @@ public interface GiftCardOrderPort {
 
     /** 创建退款单并把订单置为退款中。 */
     GiftCardRefundResult refundBegin(String orderNo, String reason);
+
+    RefundView findRefund(String orderNo, String refundNo);
+
+    List<RefundView> refundsToReconcile(long afterId);
 
     /** 微信退款终态成功。 */
     void refundConfirm(String orderNo, String refundNo, String wxRefundId);

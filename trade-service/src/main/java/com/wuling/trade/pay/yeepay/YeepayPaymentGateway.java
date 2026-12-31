@@ -261,12 +261,13 @@ public class YeepayPaymentGateway implements PaymentGateway {
         params.put("orderId", orderNo);
         params.put("orderAmount", fenToYuan(amountFen));
         params.put("goodsName", "五零时光");
-        // 等级开通费独立归平台。商品订单才使用待分账资金。
-        boolean promotionPurchase=com.wuling.trade.pay.promotion.PromotionPaymentService.isOrder(orderNo);
-        params.put("fundProcessType", promotionPurchase?"REAL_TIME":"DELAY_SETTLE");
+        // 等级开通费和礼品卡资金统一归平台，使用实时结算。
+        boolean platformPurchase=com.wuling.trade.pay.promotion.PromotionPaymentService.isOrder(orderNo)
+                || com.wuling.trade.service.PaymentService.isGiftCardOrder(orderNo);
+        params.put("fundProcessType", platformPurchase?"REAL_TIME":"DELAY_SETTLE");
         params.put("notifyUrl", properties.notifyUrl("/api/v1/app/yeepay/notify/pay"));
         // 清算回调：清算成功后才能分账/退款
-        if(!promotionPurchase) params.put("csUrl", properties.notifyUrl("/api/v1/app/yeepay/notify/clearing"));
+        if(!platformPurchase) params.put("csUrl", properties.notifyUrl("/api/v1/app/yeepay/notify/clearing"));
         if (expireTime != null) {
             params.put("expiredTime", expireTime.format(FMT));
         }

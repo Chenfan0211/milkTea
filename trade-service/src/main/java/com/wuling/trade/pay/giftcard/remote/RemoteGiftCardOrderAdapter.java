@@ -13,6 +13,7 @@ import org.springframework.util.StringUtils;
 import org.springframework.web.client.RestClient;
 
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -82,8 +83,13 @@ public class RemoteGiftCardOrderAdapter implements GiftCardOrderPort {
         body.put("transactionId", transactionId.trim());
         body.put("payerOpenid", valueOrEmpty(payerOpenid));
         body.put("callbackAmount", callbackAmount);
-        post("/internal/gift-card-orders/{orderNo}/settle", orderNo, body,
+        Map<String, Object> result = postForBody("/internal/gift-card-orders/{orderNo}/settle", orderNo, body,
                 "礼品卡订单入账失败，请稍后重试");
+        if (!orderNo.equals(result.get("orderNo")) || !"PAID".equals(result.get("payStatus"))
+                || !("PAID".equals(result.get("status")) || "COMPLETED".equals(result.get("status")))) {
+            // 内部接口的业务异常也可能返回 HTTP 200，只有营销订单明确入账才允许 trade 确认。
+            throw new BusinessException(ResultCode.ERROR, "礼品卡订单入账回执未核证，请稍后重试");
+        }
     }
 
     @Override
@@ -93,6 +99,9 @@ public class RemoteGiftCardOrderAdapter implements GiftCardOrderPort {
         Map<String, Object> result = postForBody(
                 "/internal/gift-card-orders/{orderNo}/refund-begin", orderNo, body,
                 "礼品卡退款受理失败，请稍后重试");
+        if (!orderNo.equals(result.get("orderNo"))) {
+            throw new BusinessException(ResultCode.ERROR, "礼品卡退款受理回执订单号待核对");
+        }
         return new GiftCardRefundResult(
                 asString(result.get("refundNo")),
                 asLong(result.get("amount")),
@@ -100,12 +109,45 @@ public class RemoteGiftCardOrderAdapter implements GiftCardOrderPort {
     }
 
     @Override
+    public RefundView findRefund(String orderNo, String refundNo) {
+        try {
+            Map<?, ?> result = restClient.get().uri("/internal/gift-card-orders/{orderNo}/refunds/{refundNo}", orderNo, refundNo)
+                    .header(INTERNAL_TOKEN_HEADER, internalServiceToken).retrieve().body(Map.class);
+            return result == null ? null : refundView(result);
+        } catch (Exception e) {
+            throw new BusinessException(ResultCode.ERROR, "礼品卡原退款记录待核对");
+        }
+    }
+
+    @Override
+    public List<RefundView> refundsToReconcile(long afterId) {
+        try {
+            Map<?, ?> result = restClient.get().uri("/internal/gift-card-orders/refunds/reconcile?afterId={afterId}", afterId)
+                    .header(INTERNAL_TOKEN_HEADER, internalServiceToken).retrieve().body(Map.class);
+            if (result == null || !(result.get("items") instanceof List<?> items)) {
+                throw new IllegalStateException("退款扫描回执无效");
+            }
+            return items.stream().map(item -> refundView((Map<?, ?>) item)).toList();
+        } catch (Exception e) {
+            throw new BusinessException(ResultCode.ERROR, "礼品卡退款扫描待核对");
+        }
+    }
+
+    private RefundView refundView(Map<?, ?> result) {
+        Long id = asLong(result.get("id"));
+        if (id == null || id <= 0) throw new IllegalStateException("退款记录缺少主键");
+        return new RefundView(id, asString(result.get("orderNo")), asString(result.get("refundNo")),
+                asLong(result.get("amount")), asString(result.get("status")), Boolean.TRUE.equals(result.get("latest")));
+    }
+
+    @Override
     public void refundConfirm(String orderNo, String refundNo, String wxRefundId) {
         Map<String, Object> body = new HashMap<>();
         body.put("refundNo", refundNo);
         body.put("wxRefundId", wxRefundId);
-        post("/internal/gift-card-orders/{orderNo}/refund-confirm", orderNo, body,
+        Map<String, Object> result = postForBody("/internal/gift-card-orders/{orderNo}/refund-confirm", orderNo, body,
                 "礼品卡退款确认失败，请稍后重试");
+        requireRefundReceipt(result, orderNo, refundNo, "SUCCESS");
     }
 
     @Override
@@ -113,8 +155,16 @@ public class RemoteGiftCardOrderAdapter implements GiftCardOrderPort {
         Map<String, Object> body = new HashMap<>();
         body.put("refundNo", refundNo);
         body.put("failReason", failReason);
-        post("/internal/gift-card-orders/{orderNo}/refund-fail", orderNo, body,
+        Map<String, Object> result = postForBody("/internal/gift-card-orders/{orderNo}/refund-fail", orderNo, body,
                 "礼品卡退款失败状态同步失败，请稍后重试");
+        requireRefundReceipt(result, orderNo, refundNo, "FAILED");
+    }
+
+    private void requireRefundReceipt(Map<String, Object> result, String orderNo, String refundNo, String status) {
+        if (!orderNo.equals(result.get("orderNo")) || !refundNo.equals(result.get("refundNo"))
+                || !status.equals(result.get("status"))) {
+            throw new BusinessException(ResultCode.ERROR, "礼品卡退款状态回执与原退款单不一致，待核对");
+        }
     }
 
     @SuppressWarnings("unchecked")
@@ -133,10 +183,6 @@ public class RemoteGiftCardOrderAdapter implements GiftCardOrderPort {
                     uri, orderNo, e.getMessage());
             throw new BusinessException(ResultCode.ERROR, errorMessage);
         }
-    }
-
-    private void post(String uri, String orderNo, Map<String, Object> body, String errorMessage) {
-        postForBody(uri, orderNo, body, errorMessage);
     }
 
     private String valueOrEmpty(String value) {

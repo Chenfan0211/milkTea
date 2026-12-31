@@ -4,6 +4,7 @@ import com.wuling.common.api.Result;
 import com.wuling.common.api.ResultCode;
 import com.wuling.common.exception.BusinessException;
 import com.wuling.security.CurrentUser;
+import com.wuling.trade.pay.ClientIpResolver;
 import com.wuling.trade.pay.wxpay.WxPayPrepayResult;
 import com.wuling.trade.port.UserQueryPort;
 import com.wuling.trade.service.PaymentGatewayResolver;
@@ -18,7 +19,7 @@ import java.time.LocalDateTime;
 import java.util.Map;
 
 /**
- * 礼品卡微信支付与退款入口。
+ * 礼品卡支付与退款入口。
  *
  * <p>请求中的订单号只用于定位业务单，金额和 openid 均从服务端查询，
  * 不接受客户端传入，避免金额篡改和替他人发起支付。
@@ -47,7 +48,7 @@ public class GiftCardPayController {
         this.giftCardRefundService = giftCardRefundService;
     }
 
-    /** 发起一张礼品卡的微信 JSAPI 支付。 */
+    /** 发起一张礼品卡的小程序支付。 */
     @PostMapping("/prepay")
     public Result<WxPayPrepayResult> prepay(@RequestBody Map<String, String> body) {
         String orderNo = body == null ? null : body.get("orderNo");
@@ -78,7 +79,8 @@ public class GiftCardPayController {
             throw new BusinessException(ResultCode.BAD_REQUEST, "礼品卡订单已过期，请重新下单");
         }
 
-        if (gatewayResolver.isMockChannel()) {
+        String originalChannel = paymentService.giftCardPaymentChannel(orderNo);
+        if ("MOCK".equalsIgnoreCase(originalChannel == null ? gatewayResolver.activeCollectChannel() : originalChannel)) {
             giftCardOrderPort.settle(orderNo, "DEMO-" + orderNo, null, order.getAmount());
             return Result.ok(null);
         }
@@ -89,7 +91,7 @@ public class GiftCardPayController {
                     "未获取到微信支付标识，请重新进入小程序后再试");
         }
         WxPayPrepayResult result = paymentService.prepayGiftCard(
-                orderNo, order.getAmount(), openid, "礼品卡购买", expireTime);
+                orderNo, order.getAmount(), openid, "礼品卡购买", expireTime, ClientIpResolver.resolve());
         return Result.ok(result);
     }
 

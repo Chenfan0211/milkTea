@@ -77,10 +77,35 @@ class RemoteGiftCardOrderAdapterTest {
                 .andExpect(jsonPath("$.transactionId").value("WX-1"))
                 .andExpect(jsonPath("$.payerOpenid").value("openid-7"))
                 .andExpect(jsonPath("$.callbackAmount").value(8800))
-                .andRespond(withSuccess("{}", MediaType.APPLICATION_JSON));
+                .andRespond(withSuccess("""
+                        {"orderNo":"GC202609260001","payStatus":"PAID","status":"PAID"}
+                        """, MediaType.APPLICATION_JSON));
 
         adapter.settle(ORDER_NO, "WX-1", "openid-7", 8800L);
 
+        server.verify();
+    }
+
+    @Test
+    void settleRequiresVerifiedMarketingReceiptEvenWhenHttpResponseIsSuccessful() {
+        String path = "http://marketing.test/internal/gift-card-orders/" + ORDER_NO + "/settle";
+        server.expect(requestTo(path)).andRespond(withSuccess("""
+                {"code":400,"message":"订单状态不可支付","data":null}
+                """, MediaType.APPLICATION_JSON));
+        server.expect(requestTo(path)).andRespond(withSuccess("""
+                {"orderNo":"GC-WRONG","payStatus":"PAID","status":"PAID"}
+                """, MediaType.APPLICATION_JSON));
+        server.expect(requestTo(path)).andRespond(withSuccess("""
+                {"orderNo":"GC202609260001","payStatus":"UNPAID","status":"CREATED"}
+                """, MediaType.APPLICATION_JSON));
+        server.expect(requestTo(path)).andRespond(withSuccess("""
+                {"orderNo":"GC202609260001","payStatus":"PAID","status":"COMPLETED"}
+                """, MediaType.APPLICATION_JSON));
+
+        for (int i = 0; i < 3; i++) {
+            assertThrows(BusinessException.class, () -> adapter.settle(ORDER_NO, "WX-1", "openid-7", 8800L));
+        }
+        adapter.settle(ORDER_NO, "WX-1", "openid-7", 8800L);
         server.verify();
     }
 
@@ -99,13 +124,17 @@ class RemoteGiftCardOrderAdapterTest {
                 .andExpect(header("X-Internal-Token", INTERNAL_TOKEN))
                 .andExpect(jsonPath("$.refundNo").value("GR202609260001"))
                 .andExpect(jsonPath("$.wxRefundId").value("WXR1"))
-                .andRespond(withSuccess("{}", MediaType.APPLICATION_JSON));
+                .andRespond(withSuccess("""
+                        {"orderNo":"GC202609260001","refundNo":"GR202609260001","status":"SUCCESS"}
+                        """, MediaType.APPLICATION_JSON));
         server.expect(requestTo("http://marketing.test/internal/gift-card-orders/" + ORDER_NO + "/refund-fail"))
                 .andExpect(method(HttpMethod.POST))
                 .andExpect(header("X-Internal-Token", INTERNAL_TOKEN))
                 .andExpect(jsonPath("$.refundNo").value("GR202609260001"))
                 .andExpect(jsonPath("$.failReason").value("ABNORMAL"))
-                .andRespond(withSuccess("{}", MediaType.APPLICATION_JSON));
+                .andRespond(withSuccess("""
+                        {"orderNo":"GC202609260001","refundNo":"GR202609260001","status":"FAILED"}
+                        """, MediaType.APPLICATION_JSON));
 
         GiftCardRefundResult result = adapter.refundBegin(ORDER_NO, "不需要了");
         adapter.refundConfirm(ORDER_NO, "GR202609260001", "WXR1");
@@ -114,6 +143,52 @@ class RemoteGiftCardOrderAdapterTest {
         assertEquals("GR202609260001", result.refundNo());
         assertEquals(8800L, result.amount());
         assertEquals("REFUNDING", result.status());
+        server.verify();
+    }
+
+    @Test
+    void refundStateReceiptsMustProveOriginalOrderRefundNumberAndExpectedStatus() {
+        String refundNo = "GR202609260001";
+        server.expect(requestTo("http://marketing.test/internal/gift-card-orders/" + ORDER_NO + "/refund-confirm"))
+                .andRespond(withSuccess("""
+                        {"orderNo":"GC202609260001","refundNo":"GR-WRONG","status":"SUCCESS"}
+                        """, MediaType.APPLICATION_JSON));
+        server.expect(requestTo("http://marketing.test/internal/gift-card-orders/" + ORDER_NO + "/refund-fail"))
+                .andRespond(withSuccess("""
+                        {"orderNo":"GC202609260001","refundNo":"GR202609260001","status":"SUCCESS"}
+                        """, MediaType.APPLICATION_JSON));
+        server.expect(requestTo("http://marketing.test/internal/gift-card-orders/" + ORDER_NO + "/refund-begin"))
+                .andRespond(withSuccess("""
+                        {"orderNo":"GC-WRONG","refundNo":"GR202609260001","amount":8800,"status":"REFUNDING"}
+                        """, MediaType.APPLICATION_JSON));
+
+        assertThrows(BusinessException.class, () -> adapter.refundConfirm(ORDER_NO, refundNo, "WXR1"));
+        assertThrows(BusinessException.class, () -> adapter.refundFail(ORDER_NO, refundNo, "failure"));
+        assertThrows(BusinessException.class, () -> adapter.refundBegin(ORDER_NO, "refund"));
+        server.verify();
+    }
+
+    @Test
+    void readsOriginalRefundAndReconciliationPageWithInternalToken() {
+        String refundNo = "GR202609260001";
+        server.expect(requestTo("http://marketing.test/internal/gift-card-orders/" + ORDER_NO + "/refunds/" + refundNo))
+                .andExpect(method(HttpMethod.GET))
+                .andExpect(header("X-Internal-Token", INTERNAL_TOKEN))
+                .andRespond(withSuccess("""
+                        {"id":12,"refundNo":"GR202609260001","orderNo":"GC202609260001",
+                         "amount":8800,"status":"REFUNDING","latest":true}
+                        """, MediaType.APPLICATION_JSON));
+        server.expect(requestTo("http://marketing.test/internal/gift-card-orders/refunds/reconcile?afterId=11"))
+                .andExpect(method(HttpMethod.GET))
+                .andExpect(header("X-Internal-Token", INTERNAL_TOKEN))
+                .andRespond(withSuccess("""
+                        {"items":[{"id":12,"refundNo":"GR202609260001","orderNo":"GC202609260001",
+                         "amount":8800,"status":"REFUNDING"}]}
+                        """, MediaType.APPLICATION_JSON));
+
+        assertEquals(new GiftCardOrderPort.RefundView(12, ORDER_NO, refundNo, 8800L, "REFUNDING", true),
+                adapter.findRefund(ORDER_NO, refundNo));
+        assertEquals(refundNo, adapter.refundsToReconcile(11).get(0).refundNo());
         server.verify();
     }
 

@@ -31,6 +31,7 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ThreadLocalRandom;
 
@@ -513,6 +514,21 @@ public class GiftCardService {
             throw new BusinessException(ResultCode.NOT_FOUND, "礼品卡退款单不存在");
         }
         return refund;
+    }
+
+    public boolean isLatestRefund(GiftCardRefund refund) {
+        GiftCardRefund latest = refundMapper.selectOne(new LambdaQueryWrapper<GiftCardRefund>()
+                .eq(GiftCardRefund::getOrderNo, refund.getOrderNo())
+                .orderByDesc(GiftCardRefund::getId).last("limit 1"));
+        return latest != null && Objects.equals(latest.getId(), refund.getId());
+    }
+
+    /** 顺序扫描未核证及终态记录，供 trade 恢复跨服务提交期间未收敛的支付单。 */
+    public List<GiftCardRefund> refundsToReconcile(long afterId) {
+        return refundMapper.selectList(new LambdaQueryWrapper<GiftCardRefund>()
+                .in(GiftCardRefund::getStatus, REFUND_REFUNDING, REFUND_SUCCESS, REFUND_FAILED)
+                .gt(GiftCardRefund::getId, Math.max(0L, afterId))
+                .orderByAsc(GiftCardRefund::getId).last("limit 100"));
     }
 
     private GiftCardOrder requireByOrderNoForUpdate(String orderNo) {

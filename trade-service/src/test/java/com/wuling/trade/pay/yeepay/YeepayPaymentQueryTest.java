@@ -9,6 +9,22 @@ import static org.mockito.ArgumentMatchers.*;
 import static org.junit.jupiter.api.Assertions.*;
 
 class YeepayPaymentQueryTest {
+    @Test void giftCardFundsGoDirectlyToPlatformAccount() {
+        YeepayApiClient client=mock(YeepayApiClient.class);
+        YeepayProperties props=mock(YeepayProperties.class);
+        when(props.getMerchantNo()).thenReturn("PARENT");
+        when(props.getPlatformMerchantNo()).thenReturn("PLATFORM");
+        when(props.notifyUrl(anyString())).thenAnswer(call -> "http://local" + call.getArgument(0));
+        YeepayPaymentGateway gateway=new YeepayPaymentGateway(client,props,new ObjectMapper(),"wx-test");
+        var response=mock(YopResponse.class);
+        when(response.getResult()).thenReturn(Map.of("code","OPR00000","token","TEST-TOKEN"));
+        when(client.post(eq("/rest/v1.0/trade/order"),anyMap())).thenReturn(response);
+
+        assertEquals("YEEPAY-TEST-TOKEN",gateway.prepay("GC1",100L));
+        verify(client).post(eq("/rest/v1.0/trade/order"),argThat(params -> "REAL_TIME".equals(params.get("fundProcessType"))
+                && "PLATFORM".equals(params.get("merchantNo")) && !params.containsKey("csUrl")));
+    }
+
     @Test void storedValueRechargeNeedsClearingProofAndActualUndividedAmount() {
         YeepayApiClient client=mock(YeepayApiClient.class);
         YeepayProperties props=mock(YeepayProperties.class);

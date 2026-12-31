@@ -144,7 +144,7 @@ class PromotionPaymentServiceTest {
     @Test void paymentSweepRecoversLostPromotionNotification() throws Exception {
         // 锁定定时扫描的 mapper 业务类型合同，避免共享查单路径正确但从未扫描推广支付。
         var select=PaymentMapper.class.getMethod("selectPayingBatch",long.class,int.class).getAnnotation(Select.class);
-        assertThat(String.join(" ",select.value())).contains("biz_type IN ('ORDER','STORED_VALUE','PROMOTION')", "standard_status='PAYING'");
+        assertThat(String.join(" ",select.value())).contains("biz_type IN ('ORDER','STORED_VALUE','PROMOTION','GIFT_CARD')", "standard_status='PAYING'");
         payment=payment("PAYING");
         when(payments.selectPayingBatch(0L,100)).thenReturn(List.of(payment));
         when(payments.selectById(1L)).thenAnswer(call->payment);

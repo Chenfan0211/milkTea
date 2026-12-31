@@ -52,15 +52,20 @@ public class YeepayNotifyService {
      */
     private final org.springframework.beans.factory.ObjectProvider<
             com.wuling.trade.service.RefundService> refundServiceProvider;
+    private final org.springframework.beans.factory.ObjectProvider<
+            com.wuling.trade.pay.giftcard.GiftCardRefundService> giftCardRefundServiceProvider;
 
     public YeepayNotifyService(@Qualifier("serverInternalRestClient") RestClient serverInternalRestClient,
                                org.springframework.beans.factory.ObjectProvider<
                                        com.wuling.trade.service.PaymentService> paymentServiceProvider,
                                org.springframework.beans.factory.ObjectProvider<
-                                       com.wuling.trade.service.RefundService> refundServiceProvider) {
+                                       com.wuling.trade.service.RefundService> refundServiceProvider,
+                               org.springframework.beans.factory.ObjectProvider<
+                                       com.wuling.trade.pay.giftcard.GiftCardRefundService> giftCardRefundServiceProvider) {
         this.serverInternalRestClient = serverInternalRestClient;
         this.paymentServiceProvider = paymentServiceProvider;
         this.refundServiceProvider = refundServiceProvider;
+        this.giftCardRefundServiceProvider = giftCardRefundServiceProvider;
     }
 
     /**
@@ -222,6 +227,13 @@ public class YeepayNotifyService {
             com.wuling.trade.service.PaymentService payments = paymentServiceProvider.getIfAvailable();
             if (payments == null) throw new IllegalStateException("PaymentService 不可用");
             payments.promotionRefundResult(text(root,"orderId"),refundNo,"YEEPAY");
+            return;
+        }
+        if (refundNo.startsWith("GR")) {
+            if (!refundNo.equals(text(root, "refundRequestId"))) throw new IllegalArgumentException("礼品卡退款通知缺少原请求号");
+            var giftCardRefunds = giftCardRefundServiceProvider.getIfAvailable();
+            if (giftCardRefunds == null) throw new IllegalStateException("GiftCardRefundService 不可用");
+            giftCardRefunds.reconcileRefundNotification(text(root, "orderId"), refundNo, "YEEPAY", success ? uniqueRefundNo : null);
             return;
         }
         com.wuling.trade.service.RefundService refundService =

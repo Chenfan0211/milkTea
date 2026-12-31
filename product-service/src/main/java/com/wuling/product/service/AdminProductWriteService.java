@@ -13,6 +13,7 @@ import com.wuling.product.mapper.ProductCategoryMapper;
 import com.wuling.product.mapper.ProductMapper;
 import com.wuling.product.mapper.ProductSpecMapper;
 import com.wuling.product.mapper.ProductStoreMapper;
+import com.wuling.product.port.SubjectQueryPort;
 import com.wuling.product.support.SortSupport;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -41,17 +42,20 @@ public class AdminProductWriteService {
     private final ProductStoreMapper productStoreMapper;
     private final ProductCategoryMapper productCategoryMapper;
     private final ProductQueryService productQueryService;
+    private final SubjectQueryPort subjectQueryPort;
 
     public AdminProductWriteService(ProductMapper productMapper,
                                    ProductSpecMapper productSpecMapper,
                                    ProductStoreMapper productStoreMapper,
                                    ProductCategoryMapper productCategoryMapper,
-                                   ProductQueryService productQueryService) {
+                                   ProductQueryService productQueryService,
+                                   SubjectQueryPort subjectQueryPort) {
         this.productMapper = productMapper;
         this.productSpecMapper = productSpecMapper;
         this.productStoreMapper = productStoreMapper;
         this.productCategoryMapper = productCategoryMapper;
         this.productQueryService = productQueryService;
+        this.subjectQueryPort = subjectQueryPort;
     }
 
     @Transactional(rollbackFor = Exception.class)
@@ -73,6 +77,9 @@ public class AdminProductWriteService {
         applyEditable(product, payload);
         requireCategoryId(product.getCategoryId());
         product.setOnSale(parseOnSale(payload.get("onSale")));
+        if (Integer.valueOf(1).equals(product.getOnSale())) {
+            requireSupplier(product.getSupplierSubjectId());
+        }
         if (product.getSort() == null) {
             // 未填排序号时与历史数据保持一致（全部为 0），不改变既有菜单顺序。
             product.setSort(0);
@@ -94,10 +101,14 @@ public class AdminProductWriteService {
     @Transactional(rollbackFor = Exception.class)
     public AdminProductDTO update(Long id, Map<String, Object> payload) {
         Product product = requireProduct(id);
+        boolean wasOnSale = Integer.valueOf(1).equals(product.getOnSale());
         applyEditable(product, payload);
         requireCategoryId(product.getCategoryId());
         if (payload.containsKey("onSale")) {
             product.setOnSale(parseOnSale(payload.get("onSale")));
+            if (!wasOnSale && Integer.valueOf(1).equals(product.getOnSale())) {
+                requireSupplier(product.getSupplierSubjectId());
+            }
         }
         if (product.getStoredValuePrice() == null) {
             product.setStoredValuePrice(0L);
@@ -114,6 +125,9 @@ public class AdminProductWriteService {
     public AdminProductDTO updateOnSale(Long id, String onSale) {
         Product product = requireProduct(id);
         product.setOnSale(parseOnSale(onSale));
+        if (Integer.valueOf(1).equals(product.getOnSale())) {
+            requireSupplier(product.getSupplierSubjectId());
+        }
         productMapper.updateById(product);
         productQueryService.evictMenuCache();
         return reload(id);
@@ -286,6 +300,16 @@ public class AdminProductWriteService {
         return product;
     }
 
+    private void requireSupplier(Long id) {
+        if (id == null) {
+            throw new BusinessException(ResultCode.BAD_REQUEST, "请选择商品供应商后上架");
+        }
+        SubjectQueryPort.SubjectView subject = subjectQueryPort.findById(id);
+        if (subject == null || !"SUPPLIER".equalsIgnoreCase(subject.getSubjectType())) {
+            throw new BusinessException(ResultCode.BAD_REQUEST, "商品供应商无效");
+        }
+    }
+
     private AdminProductDTO reload(Long id) {
         // 复用查询服务的组装逻辑（分类名 / 门店 / 规格数 / 上下架 / 分账状态）
         AdminProductDTO dto = productQueryService.getAdminProduct(id);
@@ -300,6 +324,23 @@ public class AdminProductWriteService {
         if (payload.containsKey("name")) product.setName(text(payload, "name"));
         if (payload.containsKey("code")) product.setCode(text(payload, "code"));
         if (payload.containsKey("categoryId")) product.setCategoryId(number(payload, "categoryId"));
+        if (payload.containsKey("supplierSubjectId")) {
+            Object raw = payload.get("supplierSubjectId");
+            if (raw == null || String.valueOf(raw).isBlank()) {
+                if (product.getSupplierSubjectId() != null) {
+                    throw new BusinessException(ResultCode.BAD_REQUEST, "请保留或重新选择已绑定的商品供应商");
+                }
+            } else {
+                Long supplierId;
+                try {
+                    supplierId = Long.parseLong(String.valueOf(raw).trim());
+                } catch (NumberFormatException e) {
+                    throw new BusinessException(ResultCode.BAD_REQUEST, "商品供应商无效");
+                }
+                requireSupplier(supplierId);
+                product.setSupplierSubjectId(supplierId);
+            }
+        }
         if (payload.containsKey("description")) product.setDescription(text(payload, "description"));
         if (payload.containsKey("image")) product.setImage(text(payload, "image"));
         if (payload.containsKey("tags")) product.setTags(toJsonArrayText(payload.get("tags")));

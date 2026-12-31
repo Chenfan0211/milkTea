@@ -57,13 +57,14 @@ class GiftCardPayControllerTest {
     @Test
     void mockPrepaySettlesExactlyOneServerPricedOrder() {
         when(orderPort.findByOrderNo(ORDER_NO)).thenReturn(order("UNPAID", "CREATED", "UNVERIFIED", null));
-        when(gatewayResolver.isMockChannel()).thenReturn(true);
+        when(gatewayResolver.activeCollectChannel()).thenReturn("MOCK");
 
         Result<WxPayPrepayResult> result = controller.prepay(Map.of("orderNo", ORDER_NO));
 
         assertNull(result.getData());
         verify(orderPort).settle(ORDER_NO, "DEMO-" + ORDER_NO, null, AMOUNT);
-        verifyNoInteractions(paymentService, userQueryPort);
+        verify(paymentService).giftCardPaymentChannel(ORDER_NO);
+        verifyNoInteractions(userQueryPort);
     }
 
     @Test
@@ -96,18 +97,19 @@ class GiftCardPayControllerTest {
         GiftCardOrderPort.GiftCardOrderView order = order("UNPAID", "CREATED", "UNVERIFIED", null);
         order.setExpireTime(expireTime);
         when(orderPort.findByOrderNo(ORDER_NO)).thenReturn(order);
-        when(gatewayResolver.isMockChannel()).thenReturn(false);
+        when(gatewayResolver.activeCollectChannel()).thenReturn("YEEPAY");
+        when(paymentService.giftCardPaymentChannel(ORDER_NO)).thenReturn("WXPAY");
         when(userQueryPort.findOpenid(USER_ID)).thenReturn("openid-7");
         WxPayPrepayResult expected = new WxPayPrepayResult();
         when(paymentService.prepayGiftCard(
-                eq(ORDER_NO), eq(AMOUNT), eq("openid-7"), anyString(), eq(expireTime)))
+                eq(ORDER_NO), eq(AMOUNT), eq("openid-7"), anyString(), eq(expireTime), isNull()))
                 .thenReturn(expected);
 
         Result<WxPayPrepayResult> result = controller.prepay(Map.of("orderNo", ORDER_NO));
 
         assertSame(expected, result.getData());
         verify(paymentService).prepayGiftCard(
-                ORDER_NO, AMOUNT, "openid-7", "礼品卡购买", expireTime);
+                ORDER_NO, AMOUNT, "openid-7", "礼品卡购买", expireTime, null);
     }
 
     @Test

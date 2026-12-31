@@ -559,9 +559,12 @@ public class ProductQueryService {
         Map<Long, ProductCategory> categoryMap = loadCategoryMap(records);
         Map<Long, List<ProductSpec>> specsMap = loadSpecsMap(records);
         Map<Long, List<String>> storeNamesMap = loadStoreNamesMap(records);
+        List<Long> supplierIds = records.stream().map(Product::getSupplierSubjectId)
+                .filter(java.util.Objects::nonNull).distinct().toList();
+        Map<Long, String> supplierNames = supplierIds.isEmpty() ? Map.of() : subjectQueryPort.findNames(supplierIds);
 
         List<AdminProductDTO> dtos = records.stream()
-                .map(p -> toAdminProductBatch(p, categoryMap, specsMap, storeNamesMap))
+                .map(p -> toAdminProductBatch(p, categoryMap, specsMap, storeNamesMap, supplierNames))
                 .toList();
         return PageResult.of(dtos, page.getCurrent(), page.getSize(), page.getTotal());
     }
@@ -605,8 +608,12 @@ public class ProductQueryService {
     private AdminProductDTO toAdminProductBatch(Product product,
                                                 Map<Long, ProductCategory> categoryMap,
                                                 Map<Long, List<ProductSpec>> specsMap,
-                                                Map<Long, List<String>> storeNamesMap) {
+                                                Map<Long, List<String>> storeNamesMap,
+                                                Map<Long, String> supplierNames) {
         AdminProductDTO dto = toAdminProductBase(product);
+        if (product.getSupplierSubjectId() != null) {
+            dto.setSupplierName(supplierNames.get(product.getSupplierSubjectId()));
+        }
         // 分类
         ProductCategory category = product.getCategoryId() == null ? null : categoryMap.get(product.getCategoryId());
         dto.setCategory(category == null ? "-" : category.getName());
@@ -705,6 +712,7 @@ public class ProductQueryService {
         dto.setProductId(product.getProductId());
         dto.setCode(product.getCode());
         dto.setName(product.getName());
+        dto.setSupplierSubjectId(product.getSupplierSubjectId());
         dto.setPrice(product.getPrice());
         dto.setOriginalPrice(product.getOriginalPrice());
         dto.setCostPrice(product.getCostPrice());
@@ -732,6 +740,9 @@ public class ProductQueryService {
     /** 单个商品 DTO（写操作后回填用），关联查询逐个进行（低频场景）。 */
     private AdminProductDTO toAdminProduct(Product product) {
         AdminProductDTO dto = toAdminProductBase(product);
+        if (product.getSupplierSubjectId() != null) {
+            dto.setSupplierName(subjectQueryPort.findName(product.getSupplierSubjectId()));
+        }
         // 分类
         ProductCategory category = product.getCategoryId() == null ? null : categoryMapper.selectById(product.getCategoryId());
         dto.setCategory(category == null ? "-" : category.getName());

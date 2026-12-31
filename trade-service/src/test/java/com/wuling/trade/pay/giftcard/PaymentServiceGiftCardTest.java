@@ -12,6 +12,7 @@ import com.wuling.trade.pay.storedvalue.StoredValueBalancePort;
 import com.wuling.trade.pay.storedvalue.StoredValueOrderPort;
 import com.wuling.trade.pay.wxpay.WxPayPrepayResult;
 import com.wuling.trade.pay.wxpay.WxPayTransaction;
+import com.wuling.trade.pay.yeepay.YeepayPaymentGateway;
 import com.wuling.trade.service.BalancePayIntentService;
 import com.wuling.trade.service.OrderService;
 import com.wuling.trade.service.PaymentGateway;
@@ -21,12 +22,18 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.springframework.dao.DuplicateKeyException;
+import org.springframework.test.util.ReflectionTestUtils;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.SimpleTransactionStatus;
 
 import java.time.LocalDateTime;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
@@ -49,6 +56,7 @@ class PaymentServiceGiftCardTest {
     private StoredValueOrderPort storedValueOrderPort;
     private GiftCardOrderPort giftCardOrderPort;
     private PaymentService service;
+    private PlatformTransactionManager transactionManager;
 
     @BeforeEach
     void setUp() {
@@ -67,6 +75,108 @@ class PaymentServiceGiftCardTest {
                 orderService, paymentMapper, orderItemMapper, gatewayResolver, alertChannel,
                 storedValueOrderPort, storedValueBalancePort, balancePayIntentService,
                 outboxService, giftCardOrderPort, mock(com.wuling.trade.subscribe.OrderSubscribeNotifier.class));
+        transactionManager = mock(PlatformTransactionManager.class);
+        when(transactionManager.getTransaction(any())).thenReturn(new SimpleTransactionStatus());
+        ReflectionTestUtils.invokeMethod(service, "setPaymentTransactionManager", transactionManager);
+        when(gatewayResolver.forCollect()).thenReturn(paymentGateway);
+        when(gatewayResolver.forChannel("WXPAY")).thenReturn(paymentGateway);
+        when(gatewayResolver.forPayment(any(Payment.class))).thenReturn(paymentGateway);
+        when(paymentGateway.channel()).thenReturn("WXPAY");
+        when(paymentGateway.fundMerchantNo()).thenReturn("WX-MERCHANT");
+
+        AtomicReference<Payment> persisted = new AtomicReference<>();
+        when(paymentMapper.selectOne(any(Wrapper.class))).thenAnswer(call -> persisted.get());
+        when(paymentMapper.insert(any(Payment.class))).thenAnswer(call -> {
+            Payment p = call.getArgument(0);
+            p.setId(11L);
+            persisted.set(p);
+            return 1;
+        });
+    }
+
+    @Test
+    void yeepayGiftCardCallbackUsesOriginalPaymentAndIssuesCardOnlyOnce() {
+        Payment payment = new Payment();
+        payment.setId(11L);
+        payment.setOrderNo(ORDER_NO);
+        payment.setBizType(Payment.BIZ_GIFT_CARD);
+        payment.setBizNo(ORDER_NO);
+        payment.setAmount(AMOUNT);
+        payment.setChannel("YEEPAY");
+        payment.setFundMerchantNo("YEE-MERCHANT");
+        payment.setPayerOpenid("openid-7");
+        payment.setStandardStatus("PAYING");
+        when(paymentMapper.selectOne(any(Wrapper.class))).thenReturn(payment);
+        when(paymentMapper.selectById(11L)).thenReturn(payment);
+        when(paymentMapper.selectByIdForUpdate(11L)).thenReturn(payment);
+        when(gatewayResolver.forPayment(payment)).thenReturn(paymentGateway);
+        when(paymentGateway.channel()).thenReturn("YEEPAY");
+        when(paymentGateway.fundMerchantNo()).thenReturn("YEE-MERCHANT");
+        when(paymentGateway.queryOrder(ORDER_NO)).thenReturn(new PaymentGateway.PaymentQueryResult(
+                "SUCCESS", null, "YEE-TX", AMOUNT, ORDER_NO, "CNY", "YEE-MERCHANT", "app", "openid-7"));
+        GiftCardOrderPort.GiftCardOrderView paid = order("PAID");
+        paid.setTransactionId("YEE-TX");
+        when(giftCardOrderPort.findByOrderNo(ORDER_NO)).thenReturn(order("UNPAID"), paid);
+
+        service.applyGatewayCallback(ORDER_NO, "YEE-TX", "YEEPAY");
+        assertEquals("PAID", payment.getStandardStatus());
+        assertEquals("YEEPAY", payment.getChannel());
+        assertEquals("YEE-TX", payment.getTransactionId());
+        assertEquals("YEE-MERCHANT", payment.getFundMerchantNo());
+        assertNotNull(service.reconcilePayment(11L));
+        verify(giftCardOrderPort, times(1)).settle(ORDER_NO, "YEE-TX", "openid-7", AMOUNT);
+        verify(orderService, never()).lockForUpdate(anyString());
+    }
+
+    @Test
+    void invalidYeepayQueryOrWrongOriginalChannelNeverIssuesCard() {
+        Payment payment = giftPayment("YEEPAY", "YEE-MERCHANT", "openid-7");
+        when(paymentMapper.selectOne(any(Wrapper.class))).thenReturn(payment);
+        when(paymentMapper.selectById(11L)).thenReturn(payment);
+        when(paymentMapper.selectByIdForUpdate(11L)).thenReturn(payment);
+        when(gatewayResolver.forPayment(payment)).thenReturn(paymentGateway);
+        when(paymentGateway.channel()).thenReturn("YEEPAY");
+        when(paymentGateway.fundMerchantNo()).thenReturn("YEE-MERCHANT");
+        when(paymentGateway.queryOrder(ORDER_NO)).thenReturn(new PaymentGateway.PaymentQueryResult(
+                "SUCCESS", null, "YEE-TX", AMOUNT + 1, ORDER_NO, "CNY", "YEE-MERCHANT", "app", "openid-7"));
+        assertThrows(BusinessException.class, () -> service.applyGatewayCallback(ORDER_NO, "YEE-TX", "YEEPAY"));
+        assertThrows(BusinessException.class, () -> service.reconcilePayment(11L));
+        when(paymentGateway.queryOrder(ORDER_NO)).thenReturn(new PaymentGateway.PaymentQueryResult(
+                "SUCCESS", null, "YEE-TX", AMOUNT, ORDER_NO, "CNY", "OTHER-MERCHANT", "app", "openid-7"));
+        assertThrows(BusinessException.class, () -> service.applyGatewayCallback(ORDER_NO, "YEE-TX", "YEEPAY"));
+        when(paymentGateway.queryOrder(ORDER_NO)).thenReturn(new PaymentGateway.PaymentQueryResult(
+                "SUCCESS", null, "YEE-TX", AMOUNT, ORDER_NO, "CNY", "YEE-MERCHANT", "app", "OTHER-OPENID"));
+        assertThrows(BusinessException.class, () -> service.applyGatewayCallback(ORDER_NO, "YEE-TX", "YEEPAY"));
+        when(paymentGateway.queryOrder(ORDER_NO)).thenReturn(new PaymentGateway.PaymentQueryResult(
+                "SUCCESS", null, "OTHER-TX", AMOUNT, ORDER_NO, "CNY", "YEE-MERCHANT", "app", "openid-7"));
+        assertThrows(BusinessException.class, () -> service.applyGatewayCallback(ORDER_NO, "YEE-TX", "YEEPAY"));
+        assertThrows(BusinessException.class, () -> service.routeWxPayCallback(transaction(AMOUNT)));
+        verify(giftCardOrderPort, never()).settle(anyString(), anyString(), any(), any());
+        assertEquals("PAYING", payment.getStandardStatus());
+    }
+
+    @Test
+    void newGiftCardUsesCollectChannelAndCommitsReservationBeforeRequest() {
+        LocalDateTime expiry = LocalDateTime.now().plusMinutes(15);
+        var yeepay = mock(YeepayPaymentGateway.class);
+        when(gatewayResolver.forCollect()).thenReturn(yeepay);
+        when(gatewayResolver.forPayment(any(Payment.class))).thenReturn(yeepay);
+        when(yeepay.channel()).thenReturn("YEEPAY");
+        when(yeepay.fundMerchantNo()).thenReturn("YEE-MERCHANT");
+        WxPayPrepayResult result = new WxPayPrepayResult();
+        result.setPrepayId("yeepay-prepay");
+        when(yeepay.prepayForMiniApp(ORDER_NO, AMOUNT, "openid-7", "礼品卡购买", expiry, "203.0.113.1"))
+                .thenAnswer(call -> {
+                    verify(transactionManager).commit(any());
+                    verify(paymentMapper).insert(any(Payment.class));
+                    return result;
+                });
+        service.prepayGiftCard(ORDER_NO, AMOUNT, "openid-7", "礼品卡购买", expiry, "203.0.113.1");
+        ArgumentCaptor<Payment> captor = ArgumentCaptor.forClass(Payment.class);
+        verify(paymentMapper).updateById(captor.capture());
+        assertEquals("YEEPAY", captor.getValue().getChannel());
+        assertEquals("YEE-MERCHANT", captor.getValue().getFundMerchantNo());
+        assertEquals("yeepay-prepay", captor.getValue().getPrepayId());
     }
 
     @Test
@@ -74,8 +184,6 @@ class PaymentServiceGiftCardTest {
         LocalDateTime expireTime = LocalDateTime.now().plusMinutes(15);
         WxPayPrepayResult prepayResult = new WxPayPrepayResult();
         prepayResult.setPrepayId("prepay-1");
-        when(gatewayResolver.activeChannel()).thenReturn("WXPAY");
-        when(gatewayResolver.active()).thenReturn(paymentGateway);
         when(paymentGateway.prepayForMiniApp(
                 ORDER_NO, AMOUNT, "openid-7", "礼品卡购买", expireTime))
                 .thenReturn(prepayResult);
@@ -102,14 +210,13 @@ class PaymentServiceGiftCardTest {
         LocalDateTime expireTime = LocalDateTime.now().plusMinutes(15);
         WxPayPrepayResult prepayResult = new WxPayPrepayResult();
         prepayResult.setPrepayId("prepay-2");
-        Payment existing = new Payment();
-        existing.setId(11L);
+        Payment existing = giftPayment("WXPAY", null, "openid-8");
         existing.setPaymentNo("PAY-EXISTING");
-        existing.setOrderNo(ORDER_NO);
-        existing.setBizType(Payment.BIZ_GIFT_CARD);
         when(paymentMapper.selectOne(any(Wrapper.class))).thenReturn(existing);
-        when(gatewayResolver.activeChannel()).thenReturn("WXPAY");
-        when(gatewayResolver.active()).thenReturn(paymentGateway);
+        var newChannel = mock(YeepayPaymentGateway.class);
+        when(gatewayResolver.forCollect()).thenReturn(newChannel);
+        when(paymentGateway.queryOrder(ORDER_NO)).thenReturn(new PaymentGateway.PaymentQueryResult(
+                "NOTPAY", null, null, AMOUNT, ORDER_NO, "CNY", "WX-MERCHANT", "app", "openid-8"));
         when(paymentGateway.prepayForMiniApp(
                 ORDER_NO, AMOUNT, "openid-8", "礼品卡购买", expireTime))
                 .thenReturn(prepayResult);
@@ -124,6 +231,20 @@ class PaymentServiceGiftCardTest {
         assertEquals("prepay-2", existing.getPrepayId());
         assertEquals("PENDING", existing.getThirdStatus());
         assertEquals("PAYING", existing.getStandardStatus());
+        assertEquals("WXPAY", service.giftCardPaymentChannel(ORDER_NO));
+        assertEquals("WX-MERCHANT", existing.getFundMerchantNo());
+        verify(gatewayResolver, never()).forCollect();
+    }
+
+    @Test
+    void historicalPaymentWithoutVerifiedMerchantCannotBeResubmitted() {
+        Payment historical = giftPayment("WXPAY", null, "openid-7");
+        when(paymentMapper.selectOne(any(Wrapper.class))).thenReturn(historical);
+        assertThrows(BusinessException.class, () -> service.prepayGiftCard(
+                ORDER_NO, AMOUNT, "openid-7", "礼品卡购买", LocalDateTime.now().plusMinutes(15)));
+        assertThrows(BusinessException.class, () -> service.prepayGiftCard(
+                ORDER_NO, AMOUNT, "OTHER-OPENID", "礼品卡购买", LocalDateTime.now().plusMinutes(15)));
+        verify(paymentGateway, never()).prepayForMiniApp(anyString(), anyLong(), anyString(), anyString(), any());
     }
 
     @Test
@@ -131,16 +252,11 @@ class PaymentServiceGiftCardTest {
         LocalDateTime expireTime = LocalDateTime.now().plusMinutes(15);
         WxPayPrepayResult prepayResult = new WxPayPrepayResult();
         prepayResult.setPrepayId("prepay-concurrent");
-        Payment concurrent = new Payment();
+        Payment concurrent = giftPayment("WXPAY", "WX-MERCHANT", "openid-7");
         concurrent.setId(12L);
-        concurrent.setPaymentNo("GCPAY-" + ORDER_NO);
-        concurrent.setOrderNo(ORDER_NO);
-        concurrent.setBizType(Payment.BIZ_GIFT_CARD);
         when(paymentMapper.selectOne(any(Wrapper.class))).thenReturn(null, concurrent);
         when(paymentMapper.insert(any(Payment.class)))
                 .thenThrow(new DuplicateKeyException("duplicate payment_no"));
-        when(gatewayResolver.activeChannel()).thenReturn("WXPAY");
-        when(gatewayResolver.active()).thenReturn(paymentGateway);
         when(paymentGateway.prepayForMiniApp(
                 ORDER_NO, AMOUNT, "openid-7", "礼品卡购买", expireTime))
                 .thenReturn(prepayResult);
@@ -173,9 +289,7 @@ class PaymentServiceGiftCardTest {
     @Test
     void callbackSettlesGiftCardAndMarksPaymentPaid() {
         when(giftCardOrderPort.findByOrderNo(ORDER_NO)).thenReturn(order("UNPAID"));
-        Payment payment = new Payment();
-        payment.setId(11L);
-        payment.setOrderNo(ORDER_NO);
+        Payment payment = giftPayment("WXPAY", null, "openid-7");
         when(paymentMapper.selectOne(any(Wrapper.class))).thenReturn(payment);
 
         service.routeWxPayCallback(transaction(AMOUNT));
@@ -193,9 +307,7 @@ class PaymentServiceGiftCardTest {
     void duplicateCallbackRepairsPaymentWithoutSettlingTwice() {
         when(giftCardOrderPort.findByOrderNo(ORDER_NO))
                 .thenReturn(order("UNPAID"), order("PAID"));
-        Payment payment = new Payment();
-        payment.setId(11L);
-        payment.setOrderNo(ORDER_NO);
+        Payment payment = giftPayment("WXPAY", "WX-MERCHANT", "openid-7");
         when(paymentMapper.selectOne(any(Wrapper.class))).thenReturn(payment);
 
         service.routeWxPayCallback(transaction(AMOUNT));
@@ -229,9 +341,7 @@ class PaymentServiceGiftCardTest {
         refunded.setStatus("CANCELED");
         refunded.setTransactionId("WX-TRANSACTION-1");
         when(giftCardOrderPort.findByOrderNo(ORDER_NO)).thenReturn(refunded);
-        Payment payment = new Payment();
-        payment.setId(11L);
-        payment.setOrderNo(ORDER_NO);
+        Payment payment = giftPayment("WXPAY", "WX-MERCHANT", "openid-7");
         payment.setStandardStatus("REFUNDED");
         payment.setThirdStatus("REFUND");
         when(paymentMapper.selectOne(any(Wrapper.class))).thenReturn(payment);
@@ -252,9 +362,7 @@ class PaymentServiceGiftCardTest {
         refunding.setStatus("PAID");
         refunding.setRefundStatus("REFUNDING");
         when(giftCardOrderPort.findByOrderNo(ORDER_NO)).thenReturn(refunding);
-        Payment payment = new Payment();
-        payment.setId(11L);
-        payment.setOrderNo(ORDER_NO);
+        Payment payment = giftPayment("WXPAY", "WX-MERCHANT", "openid-7");
         payment.setStandardStatus("PAID");
         when(paymentMapper.selectOne(any(Wrapper.class))).thenReturn(payment);
 
@@ -283,12 +391,30 @@ class PaymentServiceGiftCardTest {
         assertEquals("PAID", captor.getValue().getStandardStatus());
         assertEquals("SUCCESS", captor.getValue().getThirdStatus());
     }
+
+    private Payment giftPayment(String channel, String merchantNo, String payerOpenid) {
+        Payment payment = new Payment();
+        payment.setId(11L);
+        payment.setPaymentNo("GCPAY-" + ORDER_NO);
+        payment.setOrderNo(ORDER_NO);
+        payment.setBizType(Payment.BIZ_GIFT_CARD);
+        payment.setBizNo(ORDER_NO);
+        payment.setAmount(AMOUNT);
+        payment.setChannel(channel);
+        payment.setFundMerchantNo(merchantNo);
+        payment.setPayerOpenid(payerOpenid);
+        payment.setStandardStatus("PAYING");
+        payment.setThirdStatus("PENDING");
+        return payment;
+    }
+
     private GiftCardOrderPort.GiftCardOrderView order(String payStatus) {
         GiftCardOrderPort.GiftCardOrderView order = new GiftCardOrderPort.GiftCardOrderView();
         order.setOrderNo(ORDER_NO);
         order.setUserId(USER_ID);
         order.setAmount(AMOUNT);
         order.setPayStatus(payStatus);
+        if ("PAID".equals(payStatus)) order.setTransactionId("WX-TRANSACTION-1");
         order.setStatus("PAID".equals(payStatus) ? "PAID" : "CREATED");
         order.setVerifyStatus("UNVERIFIED");
         return order;
@@ -300,6 +426,9 @@ class PaymentServiceGiftCardTest {
         transaction.setTransactionId("WX-TRANSACTION-1");
         transaction.setPayerOpenid("openid-7");
         transaction.setTotalAmount(amount);
+        transaction.setTradeState("SUCCESS");
+        transaction.setCurrency("CNY");
+        transaction.setMchId("WX-MERCHANT");
         transaction.setNotifyId("NOTIFY-1");
         return transaction;
     }

@@ -116,9 +116,13 @@ class DedicatedEndpointConsistencyTest {
             "server/src/main/java/com/wuling/device/dto/AdminDeviceDTO.java",
             // 运营后台图片上传：首页装修 / 我的页轮播复用文件服务上传接口。
             "file-service/src/main/java/com/wuling/file/controller/FileController.java",
-            // 轮播目标商品选择：点单商品走商品管理接口，商城商品走商城管理接口。
+            // 点单商品管理及轮播目标商品选择：列表、编辑、规格和门店走商品专用接口。
+            // 商品供应商下拉复用上面登记的 SubjectBindingController。
             "product-service/src/main/java/com/wuling/product/controller/AdminProductController.java",
             "product-service/src/main/java/com/wuling/product/dto/AdminProductDTO.java",
+            "product-service/src/main/java/com/wuling/product/dto/SpecGroupsDTO.java",
+            "product-service/src/main/java/com/wuling/product/service/ProductQueryService.java",
+            "product-service/src/main/java/com/wuling/product/service/AdminProductWriteService.java",
             // 商城分类 / 商品与 SKU 维护
             "product-service/src/main/java/com/wuling/product/controller/AdminMallCategoryController.java",
             "product-service/src/main/java/com/wuling/product/controller/AdminMallProductController.java",
@@ -168,6 +172,8 @@ class DedicatedEndpointConsistencyTest {
             "src/views/marketing/profile-banner/ProfileBannerEditor.vue",
             // 轮播目标选择组件调用点单 / 商城商品专用列表接口。
             "src/views/_shared/BannerTargetFields.vue",
+            // 点单商品管理：商品专用列表、编辑、上架、规格/门店以及供应商选项。
+            "src/views/product/list/index.vue",
             "src/views/marketing/stored/index.vue",
             // 首页装修编辑弹窗复用文件服务图片上传接口。
             "src/views/system/home-decor/index.vue",

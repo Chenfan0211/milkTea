@@ -2,6 +2,7 @@ package com.wuling.trade.pay.yeepay;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.wuling.trade.pay.giftcard.GiftCardRefundService;
 import com.wuling.trade.service.RefundService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -37,6 +38,7 @@ class YeepayRefundNotifyTest {
     private static final ObjectMapper MAPPER = new ObjectMapper();
 
     private RefundService refundService;
+    private GiftCardRefundService giftCardRefundService;
     private YeepayNotifyService notifyService;
 
     @BeforeEach
@@ -48,9 +50,12 @@ class YeepayRefundNotifyTest {
 
         ObjectProvider<com.wuling.trade.service.PaymentService> paymentProvider =
                 mock(ObjectProvider.class);
+        giftCardRefundService = mock(GiftCardRefundService.class);
+        ObjectProvider<GiftCardRefundService> giftCardProvider = mock(ObjectProvider.class);
+        when(giftCardProvider.getIfAvailable()).thenReturn(giftCardRefundService);
 
         RestClient restClient = mock(RestClient.class);
-        notifyService = new YeepayNotifyService(restClient, paymentProvider, refundProvider);
+        notifyService = new YeepayNotifyService(restClient, paymentProvider, refundProvider, giftCardProvider);
     }
 
     private JsonNode json(String raw) throws Exception {
@@ -67,6 +72,17 @@ class YeepayRefundNotifyTest {
         notifyService.handleRefundNotify(root, root.toString());
 
         verify(refundService).reconcileRefundNotification("O1","RF20261127001","YEEPAY");
+    }
+
+    @Test
+    void giftCardRefundResultUsesOriginalGiftCardOrderRatherThanOrdinaryRefundService() throws Exception {
+        JsonNode root = json("""
+                {"orderId":"GC20261127001","refundRequestId":"GR20261127001","status":"SUCCESS","uniqueRefundNo":"YP-R"}
+                """);
+        notifyService.handleRefundNotify(root, root.toString());
+
+        verify(giftCardRefundService).reconcileRefundNotification("GC20261127001", "GR20261127001", "YEEPAY", "YP-R");
+        verify(refundService, never()).reconcileRefundNotification(anyString(), anyString(), anyString());
     }
 
     @Test
@@ -117,7 +133,8 @@ class YeepayRefundNotifyTest {
             @SuppressWarnings("unchecked")
             ObjectProvider<com.wuling.trade.service.PaymentService> payProvider =
                     mock(ObjectProvider.class);
-            YeepayNotifyService ns = new YeepayNotifyService(mock(RestClient.class), payProvider, provider);
+            @SuppressWarnings("unchecked") ObjectProvider<GiftCardRefundService> giftProvider = mock(ObjectProvider.class);
+            YeepayNotifyService ns = new YeepayNotifyService(mock(RestClient.class), payProvider, provider, giftProvider);
 
             JsonNode root = json("{\"orderId\":\"O3\",\"refundRequestId\":\"RF-" + status + "\",\"status\":\"" + status + "\"}");
             ns.handleRefundNotify(root, root.toString());

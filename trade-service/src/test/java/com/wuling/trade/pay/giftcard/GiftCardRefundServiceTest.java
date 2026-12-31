@@ -11,10 +11,15 @@ import com.wuling.trade.service.PaymentGatewayResolver;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.SimpleTransactionStatus;
+
+import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
@@ -36,6 +41,7 @@ class GiftCardRefundServiceTest {
     private PaymentMapper paymentMapper;
     private AlertChannel alertChannel;
     private GiftCardRefundService service;
+    private PlatformTransactionManager tx;
 
     @BeforeEach
     void setUp() {
@@ -44,8 +50,16 @@ class GiftCardRefundServiceTest {
         paymentGateway = mock(PaymentGateway.class);
         paymentMapper = mock(PaymentMapper.class);
         alertChannel = mock(AlertChannel.class);
+        tx = mock(PlatformTransactionManager.class);
+        when(tx.getTransaction(any())).thenAnswer(invocation -> new SimpleTransactionStatus());
+        when(paymentMapper.update(any(Payment.class), any(Wrapper.class))).thenReturn(1);
+        when(paymentGateway.channel()).thenReturn("WXPAY");
+        when(paymentGateway.fundMerchantNo()).thenReturn("original-wx-merchant");
+        when(gatewayResolver.forPayment(any(Payment.class))).thenReturn(paymentGateway);
+        when(orderPort.findRefund(eq(ORDER_NO), anyString())).thenAnswer(invocation ->
+                new GiftCardOrderPort.RefundView(1L, ORDER_NO, invocation.getArgument(1), AMOUNT, "REFUNDING", true));
         service = new GiftCardRefundService(
-                orderPort, gatewayResolver, paymentMapper, alertChannel);
+                orderPort, gatewayResolver, paymentMapper, alertChannel, tx);
     }
 
     @Test
@@ -77,7 +91,7 @@ class GiftCardRefundServiceTest {
     @Test
     void acceptedRefundReturnsRefundingState() {
         when(orderPort.findByOrderNo(ORDER_NO)).thenReturn(refundableOrder());
-        when(paymentMapper.selectOne(any(Wrapper.class))).thenReturn(payment());
+        when(paymentMapper.selectList(any(Wrapper.class))).thenReturn(List.of(payment()));
         when(gatewayResolver.isMockChannel()).thenReturn(false);
         when(gatewayResolver.active()).thenReturn(paymentGateway);
         when(orderPort.refundBegin(ORDER_NO, "不需要了"))
@@ -99,9 +113,94 @@ class GiftCardRefundServiceTest {
     }
 
     @Test
+    void yeepayGiftCardRefundUsesOriginalPaymentChannelWhenDefaultIsWechat() {
+        Payment stored = payment();
+        stored.setChannel("YEEPAY");
+        stored.setFundMerchantNo("original-yeepay-merchant");
+        PaymentGateway wxpay = mock(PaymentGateway.class);
+        when(wxpay.channel()).thenReturn("WXPAY");
+        when(paymentGateway.channel()).thenReturn("YEEPAY");
+        when(paymentGateway.fundMerchantNo()).thenReturn(stored.getFundMerchantNo());
+        service = new GiftCardRefundService(orderPort,
+                new PaymentGatewayResolver(java.util.List.of(wxpay, paymentGateway), "wxpay", "yeepay"),
+                paymentMapper, alertChannel, tx);
+        when(orderPort.findByOrderNo(ORDER_NO)).thenReturn(refundableOrder());
+        when(paymentMapper.selectList(any(Wrapper.class))).thenReturn(List.of(stored));
+        when(orderPort.refundBegin(ORDER_NO, "refund"))
+                .thenReturn(new GiftCardRefundResult("GR202609260001", AMOUNT, "REFUNDING"));
+        when(paymentGateway.refund(ORDER_NO, "GR202609260001", AMOUNT, "refund"))
+                .thenReturn(new PaymentGateway.RefundApplyResult(true, "YP-REFUND", null));
+
+        assertEquals("REFUNDING", service.refund(ORDER_NO, USER_ID, "refund").status());
+        verify(paymentGateway).refund(ORDER_NO, "GR202609260001", AMOUNT, "refund");
+        verify(wxpay, never()).refund(anyString(), anyString(), anyLong(), anyString());
+    }
+
+    @Test
+    void yeepayExplicitRejectionPreservesOriginalRefundNumberForVerifiedQuery() {
+        Payment stored = payment();
+        stored.setChannel("YEEPAY");
+        stored.setFundMerchantNo("original-yeepay-merchant");
+        when(paymentGateway.channel()).thenReturn("YEEPAY");
+        when(paymentGateway.fundMerchantNo()).thenReturn(stored.getFundMerchantNo());
+        when(gatewayResolver.active()).thenReturn(paymentGateway);
+        when(gatewayResolver.forPayment(stored)).thenReturn(paymentGateway);
+        when(orderPort.findByOrderNo(ORDER_NO)).thenReturn(refundableOrder());
+        when(paymentMapper.selectList(any(Wrapper.class))).thenReturn(List.of(stored));
+        when(orderPort.refundBegin(ORDER_NO, "refund"))
+                .thenReturn(new GiftCardRefundResult("GR202609260001", AMOUNT, "REFUNDING"));
+        when(paymentGateway.refund(ORDER_NO, "GR202609260001", AMOUNT, "refund"))
+                .thenReturn(new PaymentGateway.RefundApplyResult(false, null, "渠道明确拒绝"));
+
+        assertThrows(BusinessException.class, () -> service.refund(ORDER_NO, USER_ID, "refund"));
+        verify(orderPort, never()).refundFail(anyString(), anyString(), anyString());
+        ArgumentCaptor<Payment> captor = ArgumentCaptor.forClass(Payment.class);
+        verify(paymentMapper).update(captor.capture(), any(Wrapper.class));
+        assertEquals("REFUNDING", captor.getValue().getStandardStatus());
+    }
+
+    @Test
+    void historicalWechatRefundKeepsOriginalRouteAfterYeepaySwitch() {
+        Payment stored = payment();
+        stored.setFundMerchantNo(null);
+        PaymentGateway yeepay = mock(PaymentGateway.class);
+        when(yeepay.channel()).thenReturn("YEEPAY");
+        service = new GiftCardRefundService(orderPort,
+                new PaymentGatewayResolver(List.of(paymentGateway, yeepay), "yeepay", "yeepay"),
+                paymentMapper, alertChannel, tx);
+        when(orderPort.findByOrderNo(ORDER_NO)).thenReturn(refundableOrder());
+        when(paymentMapper.selectList(any(Wrapper.class))).thenReturn(List.of(stored));
+        when(paymentGateway.queryOrder(ORDER_NO)).thenReturn(new PaymentGateway.PaymentQueryResult(
+                "SUCCESS", null, stored.getTransactionId(), AMOUNT, ORDER_NO, "CNY", "original-wx-merchant", "app", "payer"));
+        when(orderPort.refundBegin(ORDER_NO, "refund"))
+                .thenReturn(new GiftCardRefundResult("GR202609260001", AMOUNT, "REFUNDING"));
+        when(paymentGateway.refund(ORDER_NO, "GR202609260001", AMOUNT, "refund"))
+                .thenReturn(new PaymentGateway.RefundApplyResult(true, "WX-REFUND", null));
+
+        assertEquals("REFUNDING", service.refund(ORDER_NO, USER_ID, "refund").status());
+        assertEquals("original-wx-merchant", stored.getFundMerchantNo());
+        verify(paymentGateway).refund(ORDER_NO, "GR202609260001", AMOUNT, "refund");
+        verify(yeepay, never()).refund(anyString(), anyString(), anyLong(), anyString());
+    }
+
+    @Test
+    void missingHistoricalWechatMerchantRequiresMatchingOriginalQueryBeforeRefundBegin() {
+        Payment stored = payment();
+        stored.setFundMerchantNo(null);
+        when(orderPort.findByOrderNo(ORDER_NO)).thenReturn(refundableOrder());
+        when(paymentMapper.selectList(any(Wrapper.class))).thenReturn(List.of(stored));
+        when(paymentGateway.queryOrder(ORDER_NO)).thenReturn(new PaymentGateway.PaymentQueryResult(
+                "SUCCESS", null, "wrong-transaction", AMOUNT, ORDER_NO, "CNY", "original-wx-merchant", "app", "payer"));
+
+        assertThrows(BusinessException.class, () -> service.refund(ORDER_NO, USER_ID, "refund"));
+        verify(orderPort, never()).refundBegin(anyString(), anyString());
+        verify(paymentGateway, never()).refund(anyString(), anyString(), anyLong(), anyString());
+    }
+
+    @Test
     void synchronousGatewayFailureRestoresOrderAndThrows() {
         when(orderPort.findByOrderNo(ORDER_NO)).thenReturn(refundableOrder());
-        when(paymentMapper.selectOne(any(Wrapper.class))).thenReturn(payment());
+        when(paymentMapper.selectList(any(Wrapper.class))).thenReturn(List.of(payment()));
         when(gatewayResolver.isMockChannel()).thenReturn(false);
         when(gatewayResolver.active()).thenReturn(paymentGateway);
         when(orderPort.refundBegin(ORDER_NO, "不需要了"))
@@ -128,7 +227,7 @@ class GiftCardRefundServiceTest {
     @Test
     void unknownGatewayFailureKeepsRefundingAndAlerts() {
         when(orderPort.findByOrderNo(ORDER_NO)).thenReturn(refundableOrder());
-        when(paymentMapper.selectOne(any(Wrapper.class))).thenReturn(payment());
+        when(paymentMapper.selectList(any(Wrapper.class))).thenReturn(List.of(payment()));
         when(gatewayResolver.isMockChannel()).thenReturn(false);
         when(gatewayResolver.active()).thenReturn(paymentGateway);
         when(orderPort.refundBegin(ORDER_NO, "不需要了"))
@@ -167,7 +266,7 @@ class GiftCardRefundServiceTest {
         GiftCardOrderPort.GiftCardOrderView order = refundableOrder();
         Payment storedPayment = payment();
         when(orderPort.findByOrderNo(ORDER_NO)).thenReturn(order);
-        when(paymentMapper.selectOne(any(Wrapper.class))).thenReturn(storedPayment);
+        when(paymentMapper.selectList(any(Wrapper.class))).thenReturn(List.of(storedPayment));
         when(gatewayResolver.isMockChannel()).thenReturn(false);
         when(gatewayResolver.active()).thenReturn(paymentGateway);
         when(orderPort.refundBegin(ORDER_NO, "不需要了")).thenAnswer(invocation -> {
@@ -201,7 +300,11 @@ class GiftCardRefundServiceTest {
     @Test
     void mockRefundCompletesImmediatelyAndMarksPaymentRefunded() {
         when(orderPort.findByOrderNo(ORDER_NO)).thenReturn(refundableOrder());
-        when(paymentMapper.selectOne(any(Wrapper.class))).thenReturn(payment());
+        Payment mockPayment = payment();
+        mockPayment.setChannel("MOCK");
+        mockPayment.setFundMerchantNo(null);
+        when(paymentMapper.selectList(any(Wrapper.class))).thenReturn(List.of(mockPayment));
+        when(paymentGateway.channel()).thenReturn("MOCK");
         when(gatewayResolver.isMockChannel()).thenReturn(true);
         when(orderPort.refundBegin(ORDER_NO, "不需要了"))
                 .thenReturn(new GiftCardRefundResult("GR202609260001", AMOUNT, "REFUNDING"));
@@ -218,30 +321,87 @@ class GiftCardRefundServiceTest {
     }
 
     @Test
-    void refundCallbackSynchronizesPaymentTerminalStatus() {
-        when(paymentMapper.selectOne(any(Wrapper.class))).thenReturn(payment());
-
+    void refundCallbackSynchronizesVerifiedSuccessAndDuplicateIsIdempotent() {
+        Payment stored = payment();
+        stored.setStandardStatus("REFUNDING");
+        when(paymentMapper.selectList(any(Wrapper.class))).thenReturn(List.of(stored));
+        when(orderPort.findByOrderNo(ORDER_NO)).thenReturn(refundableOrder());
+        when(paymentGateway.queryRefundVerifiedAmounts(ORDER_NO, "GR202609260001", AMOUNT, AMOUNT)).thenReturn("SUCCESS");
         service.onRefundResult(ORDER_NO, "GR202609260001", true, "WXR1", null);
 
         ArgumentCaptor<Payment> success = ArgumentCaptor.forClass(Payment.class);
         verify(paymentMapper).update(success.capture(), any(Wrapper.class));
         assertEquals("REFUNDED", success.getValue().getStandardStatus());
         assertEquals("REFUND", success.getValue().getThirdStatus());
+        verify(orderPort).refundConfirm(ORDER_NO, "GR202609260001", "WXR1");
 
-        when(paymentMapper.selectOne(any(Wrapper.class))).thenReturn(payment());
-        service.onRefundResult(ORDER_NO, "GR202609260002", false, null, "ABNORMAL");
+        when(orderPort.findRefund(ORDER_NO, "GR202609260001")).thenReturn(
+                new GiftCardOrderPort.RefundView(1L, ORDER_NO, "GR202609260001", AMOUNT, "SUCCESS", true));
+        service.onRefundResult(ORDER_NO, "GR202609260001", true, "WXR1", null);
+        verify(orderPort, times(1)).refundConfirm(anyString(), anyString(), anyString());
+        verify(paymentMapper, times(1)).update(any(Payment.class), any(Wrapper.class));
+    }
 
-        ArgumentCaptor<Payment> failure = ArgumentCaptor.forClass(Payment.class);
-        verify(paymentMapper, times(2)).update(failure.capture(), any(Wrapper.class));
-        Payment last = failure.getAllValues().get(1);
-        assertEquals("PAID", last.getStandardStatus());
-        assertEquals("SUCCESS", last.getThirdStatus());
+    @Test
+    void lateFailureForOlderAttemptCannotReleaseNewRefund() {
+        Payment stored = payment();
+        stored.setStandardStatus("REFUNDING");
+        when(paymentMapper.selectList(any(Wrapper.class))).thenReturn(List.of(stored));
+        when(orderPort.findByOrderNo(ORDER_NO)).thenReturn(refundableOrder());
+        when(orderPort.findRefund(ORDER_NO, "GR202609260001")).thenReturn(
+                new GiftCardOrderPort.RefundView(1L, ORDER_NO, "GR202609260001", AMOUNT, "FAILED", false));
+        when(paymentGateway.queryRefundVerifiedAmounts(ORDER_NO, "GR202609260001", AMOUNT, AMOUNT)).thenReturn("CLOSED");
+        service.onRefundResult(ORDER_NO, "GR202609260001", false, null, "CLOSED");
+
+        assertEquals("REFUNDING", stored.getStandardStatus());
+        verify(orderPort, never()).refundFail(anyString(), anyString(), anyString());
+        verify(paymentMapper, never()).update(any(Payment.class), any(Wrapper.class));
+    }
+
+    @Test
+    void yeepayNotificationMustAgreeWithOriginalPaymentAndRefundEvidence() {
+        Payment stored = payment();
+        stored.setChannel("YEEPAY");
+        stored.setFundMerchantNo("original-yeepay-merchant");
+        stored.setStandardStatus("REFUNDING");
+        when(paymentGateway.channel()).thenReturn("YEEPAY");
+        when(paymentGateway.fundMerchantNo()).thenReturn(stored.getFundMerchantNo());
+        when(paymentMapper.selectList(any(Wrapper.class))).thenReturn(List.of(stored));
+        when(orderPort.findByOrderNo(ORDER_NO)).thenReturn(refundableOrder());
+        assertThrows(BusinessException.class,
+                () -> service.reconcileRefundNotification(ORDER_NO, "GR202609260001", "WXPAY", "WRONG"));
+        when(orderPort.findRefund(ORDER_NO, "GR202609260001")).thenReturn(
+                new GiftCardOrderPort.RefundView(1L, ORDER_NO, "GR202609260001", AMOUNT + 1, "REFUNDING", true));
+        assertThrows(BusinessException.class,
+                () -> service.reconcileRefundNotification(ORDER_NO, "GR202609260001", "YEEPAY", "YP"));
+        verify(paymentGateway, never()).queryRefundVerifiedAmounts(anyString(), anyString(), anyLong(), anyLong());
+        verify(orderPort, never()).refundConfirm(anyString(), anyString(), any());
+    }
+
+    @Test
+    void reconciliationWithoutNotificationChecksOriginalYeepayRefundAndConverges() {
+        Payment stored = payment();
+        stored.setChannel("YEEPAY");
+        stored.setFundMerchantNo("original-yeepay-merchant");
+        stored.setStandardStatus("REFUNDING");
+        when(paymentGateway.channel()).thenReturn("YEEPAY");
+        when(paymentGateway.fundMerchantNo()).thenReturn(stored.getFundMerchantNo());
+        when(paymentMapper.selectList(any(Wrapper.class))).thenReturn(List.of(stored));
+        when(orderPort.findByOrderNo(ORDER_NO)).thenReturn(refundableOrder());
+        var refund = new GiftCardOrderPort.RefundView(1L, ORDER_NO, "GR202609260001", AMOUNT, "REFUNDING", true);
+        when(orderPort.refundsToReconcile(0L)).thenReturn(List.of(refund));
+        when(paymentGateway.queryRefundVerifiedAmounts(ORDER_NO, refund.refundNo(), AMOUNT, AMOUNT)).thenReturn("SUCCESS");
+        service.reconcileRefunds();
+
+        assertEquals("REFUNDED", stored.getStandardStatus());
+        verify(orderPort).refundConfirm(ORDER_NO, refund.refundNo(), null);
+        verify(paymentGateway, never()).refund(anyString(), anyString(), anyLong(), anyString());
     }
 
     @Test
     void missingPaymentRecordBlocksRefundBeforeRemoteStateChange() {
         when(orderPort.findByOrderNo(ORDER_NO)).thenReturn(refundableOrder());
-        when(paymentMapper.selectOne(any(Wrapper.class))).thenReturn(null);
+        when(paymentMapper.selectList(any(Wrapper.class))).thenReturn(List.of());
 
         BusinessException ex = assertThrows(BusinessException.class,
                 () -> service.refund(ORDER_NO, USER_ID, "不需要了"));
@@ -255,7 +415,7 @@ class GiftCardRefundServiceTest {
         when(orderPort.findByOrderNo(ORDER_NO)).thenReturn(refundableOrder());
         Payment payment = payment();
         payment.setStandardStatus("PAYING");
-        when(paymentMapper.selectOne(any(Wrapper.class))).thenReturn(payment);
+        when(paymentMapper.selectList(any(Wrapper.class))).thenReturn(List.of(payment));
 
         BusinessException ex = assertThrows(BusinessException.class,
                 () -> service.refund(ORDER_NO, USER_ID, "不需要了"));
@@ -269,7 +429,7 @@ class GiftCardRefundServiceTest {
         when(orderPort.findByOrderNo(ORDER_NO)).thenReturn(refundableOrder());
         Payment payment = payment();
         payment.setAmount(AMOUNT + 1);
-        when(paymentMapper.selectOne(any(Wrapper.class))).thenReturn(payment);
+        when(paymentMapper.selectList(any(Wrapper.class))).thenReturn(List.of(payment));
 
         BusinessException ex = assertThrows(BusinessException.class,
                 () -> service.refund(ORDER_NO, USER_ID, "不需要了"));
@@ -283,7 +443,7 @@ class GiftCardRefundServiceTest {
         when(orderPort.findByOrderNo(ORDER_NO)).thenReturn(refundableOrder());
         Payment payment = payment();
         payment.setTransactionId("WX-TRANSACTION-OTHER");
-        when(paymentMapper.selectOne(any(Wrapper.class))).thenReturn(payment);
+        when(paymentMapper.selectList(any(Wrapper.class))).thenReturn(List.of(payment));
 
         BusinessException ex = assertThrows(BusinessException.class,
                 () -> service.refund(ORDER_NO, USER_ID, "不需要了"));
@@ -308,6 +468,8 @@ class GiftCardRefundServiceTest {
         Payment payment = new Payment();
         payment.setId(11L);
         payment.setBizType(Payment.BIZ_GIFT_CARD);
+        payment.setChannel("WXPAY");
+        payment.setFundMerchantNo("original-wx-merchant");
         payment.setOrderNo(ORDER_NO);
         payment.setAmount(AMOUNT);
         payment.setTransactionId("WX-TRANSACTION-1");

@@ -22,6 +22,7 @@ import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.ValueOperations;
 
 import java.util.List;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -48,6 +49,7 @@ import static org.mockito.Mockito.when;
 class AdminProductImageMappingTest {
 
     private ProductMapper productMapper;
+    private SubjectQueryPort subjects;
     private ProductQueryService service;
 
     @BeforeAll
@@ -61,6 +63,7 @@ class AdminProductImageMappingTest {
         ProductCategoryMapper categoryMapper = mock(ProductCategoryMapper.class);
         ProductSpecMapper specMapper = mock(ProductSpecMapper.class);
         ProductStoreMapper storeMapper = mock(ProductStoreMapper.class);
+        subjects = mock(SubjectQueryPort.class);
         RedisManager redisManager = mock(RedisManager.class);
         StringRedisTemplate redis = mock(StringRedisTemplate.class);
         ValueOperations<String, String> valueOps = mock(ValueOperations.class);
@@ -75,7 +78,7 @@ class AdminProductImageMappingTest {
         when(productMapper.selectBatchIds(any())).thenReturn(List.of());
 
         service = new ProductQueryService(productMapper, categoryMapper, specMapper,
-                storeMapper, mock(SubjectQueryPort.class), new ObjectMapper(), redisManager);
+                storeMapper, subjects, new ObjectMapper(), redisManager);
     }
 
     /** 让分页查询返回指定的一行商品，取回组装后的 DTO。 */
@@ -128,5 +131,21 @@ class AdminProductImageMappingTest {
 
         assertEquals(image, dto.getImage(), "缩略图应正常下发");
         assertEquals(image, dto.getGalleryImage(), "单图商品详情大图应复用缩略图");
+    }
+
+    @Test
+    void adminListAndDetailExposeSupplierIdentityAndName() {
+        Product product = productWithImages(null, null);
+        product.setSupplierSubjectId(10L);
+        when(subjects.findNames(List.of(10L))).thenReturn(Map.of(10L, "测试供应商"));
+        when(subjects.findName(10L)).thenReturn("测试供应商");
+        when(productMapper.selectById(1L)).thenReturn(product);
+
+        AdminProductDTO row = singleRow(product);
+        assertEquals(10L, row.getSupplierSubjectId());
+        assertEquals("测试供应商", row.getSupplierName());
+        AdminProductDTO detail = service.getAdminProduct(1L);
+        assertEquals(10L, detail.getSupplierSubjectId());
+        assertEquals("测试供应商", detail.getSupplierName());
     }
 }
